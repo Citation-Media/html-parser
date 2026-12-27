@@ -174,3 +174,26 @@ test "range profile skips raw copies and attributes but retains decoded text and
     }
     assert(count > 10 && spans.next().is_none() && !spans.failed && !full.failed)
 }
+
+test "range text stays whole and streaming keeps CRLF together at 64 KiB" {
+    let text = "\r\n"
+    for _ in 0..65533 { text.push("a") }
+    text.push("\r\n  b ")
+    let src = "<pre>$text</pre>"
+    let whole = ranges(src.clone())
+    let open = whole.next() ?? fail std.NotFound {}
+    let event = whole.next() ?? fail std.NotFound {}
+    let close = whole.next() ?? fail std.NotFound {}
+    assert(open.tag == "pre" && event.kind == "text" && close.kind == "close")
+    assert(event.value == text && whole.next().is_none() && !whole.failed)
+    let w = Walker {}
+    w.push(src[0..65541],false)
+    let _ = w.next() ?? fail std.NotFound {}
+    assert(w.next().is_none())
+    w.push(src[65541..src.len()],true)
+    let left = w.next() ?? fail std.NotFound {}
+    let right = w.next() ?? fail std.NotFound {}
+    assert(left.value.len() == 65535 && right.value.starts_with("\r\n"))
+    assert(left.end_byte == right.start_byte && left.end_byte == 65540)
+    assert(!w.failed)
+}

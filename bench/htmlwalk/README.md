@@ -65,3 +65,5 @@ Keep the original message immutable. Store annotations and the visible reply sep
 ## Selective reads from a complete source
 
 When the entire decoded input is available, `let w = htmlwalk.ranges(source)` moves it into the walker. Drain `w.next()` without pushing. The same events retain normalized tag names, decoded text, flags and absolute ranges. Their `raw` strings and `attributes` arrays are empty. Read `w.feed.src[e.start_byte..e.end_byte]` for source spelling. For explicit opens only, use `htmltokens.attribute(w.feed.src[e.name_end..e.end_byte-1],"href")` for one raw value. This skips allocation and decoding of unused attributes. Decode a selected value in attribute context before using it as text. Use the default walker for chunked input or owned copies of every attribute.
+
+The range profile emits a complete lexical text node in one event, even above 64 KiB. It can therefore allocate a decoded string as large as the node. The default streaming profile keeps its bounded text blocks and avoids splitting CRLF between events. Consumers of the streaming profile should still coalesce adjacent text events when they represent a single editable field.

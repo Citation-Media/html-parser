@@ -206,11 +206,20 @@ priv fn dispatch(mut w: Walker) -> Option<Event> {
 // with room for an unfinished character reference at the boundary.
 priv const TEXT_BLOCK: u64 = 65536
 
+priv fn decoded(stack: Vec<Frame>, move body: str) -> str {
+    let depth = stack.len()
+    if !body.contains("&") || (depth > 0 && among(stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ")) { return body }
+    html.decode_entities(body)
+}
+
 priv fn text_event(mut w: Walker) -> Event {
     let first = w.offset
     let end = w.text.len()
     if end-first > TEXT_BLOCK {
         end = w.text.floor_char_boundary(first+TEXT_BLOCK)
+        // Keep a CRLF pair in the same event, even when the LF was
+        // supplied by the next push.
+        if w.text.byte(end-1) == 13 && w.text.byte(end) == 10 { end -= 1 }
         let i = end
         while i > first {
             i -= 1
@@ -228,11 +237,10 @@ priv fn text_event(mut w: Walker) -> Event {
     let start_byte = w.text_start+first
     let end_byte = w.text_start+end
     let depth = w.stack.len()
-    let literal = depth > 0 && among(w.stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ")
     let body = if end == w.text.len() && first == 0 { std.mem.replace(mut w.text,"") }
                else { w.text[first..end].clone() }
     let raw = if w.ranges_only { "" } else { body.clone() }
-    let value = if !literal && body.contains("&") { html.decode_entities(body) } else { body }
+    let value = decoded(w.stack,body)
     w.offset = end
     if w.text.is_empty() || end == w.text.len() { w.text = ""; w.offset = 0 }
     Event { kind:"text", raw, value, start_byte, end_byte, depth }
@@ -249,6 +257,12 @@ pub fn Walker.next(mut w: Walker) -> Option<Event> {
         if w.text.len()-w.offset > TEXT_BLOCK { return .Some(text_event(mut w)) }
         if w.feed.next() is .Some(t) {
             if t.kind == htmltokens.TEXT {
+                if w.ranges_only && w.feed.final && w.feed.base == 0 && w.text.is_empty() {
+                    // A complete source has an exact lexical end. Avoid
+                    // rebuilding it in blocks or splitting editable text.
+                    let value = decoded(w.stack,w.feed.src[t.start..t.end].clone())
+                    return .Some(Event { kind:"text",start_byte:t.start,end_byte:t.end,value,depth:w.stack.len() })
+                }
                 if w.text.is_empty() { w.text_start = w.feed.base+t.start }
                 w.text.push(w.feed.src[t.start..t.end])
                 continue
