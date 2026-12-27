@@ -13,12 +13,19 @@ pub struct Event {
 }
 
 pub struct Walker {
+    ranges_only: bool = false,
     max_depth: u64 = 1024, failed: bool = false, depth_exceeded: bool = false,
     feed: htmltokens.Feed = htmltokens.Feed {}, stack: Vec<Frame> = [],
     nearest: Map<str,u64> = Map.new(),
     text: str = "", text_start: u64 = 0, offset: u64 = 0,
     pending: Option<Event> = .None, target: u64 = 0, empty: bool = false,
     void_end: Option<u64> = .None,
+}
+
+// Take ownership of a complete source without copying it into the feed.
+// Keep the original in feed.src so the consumer can inspect selected ranges.
+pub fn ranges(move source: str) -> Walker {
+    Walker { ranges_only:true, feed:htmltokens.Feed { src:source, final:true } }
 }
 
 pub fn Walker.push(mut w: Walker, chunk: str, final: bool) {
@@ -129,7 +136,7 @@ priv fn attributes(src: str, first: u64, end: u64) -> Vec<Attribute> {
 priv fn stage(mut w: Walker, t: htmltokens.Token) {
     let first = w.feed.begin
     let e = Event {
-        kind:"declaration", raw:w.feed.src[first..t.after].clone(),
+        kind:"declaration", raw:if w.ranges_only { "" } else { w.feed.src[first..t.after].clone() },
         start_byte:w.feed.base+first, end_byte:w.feed.base+t.after,
     }
     w.target = w.stack.len()
@@ -146,7 +153,7 @@ priv fn stage(mut w: Walker, t: htmltokens.Token) {
             if !e.unmatched { w.target = index }
         } else {
             e.kind = "open"
-            e.attributes = attributes(w.feed.src,t.end,t.after-1)
+            if !w.ranges_only { e.attributes = attributes(w.feed.src,t.end,t.after-1) }
             w.target = implied(w.stack,e.tag)
             // HTML ignores a slash on a non-void start tag. In foreign
             // content a self-closing slash still closes the element.
@@ -222,10 +229,12 @@ priv fn text_event(mut w: Walker) -> Event {
     let end_byte = w.text_start+end
     let depth = w.stack.len()
     let literal = depth > 0 && among(w.stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ")
-    let raw = w.text[first..end].clone()
-    let value = if !literal && raw.contains("&") { html.decode_entities(raw) } else { raw.clone() }
+    let body = if end == w.text.len() && first == 0 { std.mem.replace(mut w.text,"") }
+               else { w.text[first..end].clone() }
+    let raw = if w.ranges_only { "" } else { body.clone() }
+    let value = if !literal && body.contains("&") { html.decode_entities(body) } else { body }
     w.offset = end
-    if end == w.text.len() { w.text = ""; w.offset = 0 }
+    if w.text.is_empty() || end == w.text.len() { w.text = ""; w.offset = 0 }
     Event { kind:"text", raw, value, start_byte, end_byte, depth }
 }
 

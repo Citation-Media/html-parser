@@ -61,3 +61,7 @@ Compile the consumer, `htmlwalk` and `htmltokens` into one native program or Was
 4. Drain the final events. Discard partial output on `failed` or `depth_exceeded`. Return one document or batches of results across the Wasm boundary. No per-token JavaScript callbacks are needed.
 
 Keep the original message immutable. Store annotations and the visible reply separately. Rules that recognize signatures across text nodes or continue formatting across invalid markup belong in the consumer. UTF-8 source offsets, UTF-16 text offsets and preorder node indices are different coordinate systems.
+
+## Selective reads from a complete source
+
+When the entire decoded input is available, `let w = htmlwalk.ranges(source)` moves it into the walker. Drain `w.next()` without pushing. The same events retain normalized tag names, decoded text, flags and absolute ranges. Their `raw` strings and `attributes` arrays are empty. Read `w.feed.src[e.start_byte..e.end_byte]` for source spelling. For explicit opens only, use `htmltokens.attribute(w.feed.src[e.name_end..e.end_byte-1],"href")` for one raw value. This skips allocation and decoding of unused attributes. Decode a selected value in attribute context before using it as text. Use the default walker for chunked input or owned copies of every attribute.

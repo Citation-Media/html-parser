@@ -150,3 +150,27 @@ test "deep repeated tags and unmatched closes restore the previous open name" {
     let protected = events("<b><template></b></template></b>",6)
     assert(protected[2].unmatched && !protected[4].unmatched)
 }
+
+test "range profile skips raw copies and attributes but retains decoded text and structural events" {
+    let source = "<!--α--><table><tr><td CLASS='x&amp;y'>🦊&amp;B</table><script>x&amp;</script></i><a"
+    let spans = ranges(source.clone())
+    let full = Walker {}
+    full.push(source,true)
+    let count: u64 = 0
+    while full.next() is .Some(a) {
+        let b = spans.next() ?? fail std.NotFound {}
+        assert(b.raw.is_empty() && b.attributes.is_empty())
+        assert(a.kind == b.kind && a.tag == b.tag && a.value == b.value)
+        assert(a.implicit == b.implicit && a.unmatched == b.unmatched && a.depth == b.depth)
+        assert(a.start_byte == b.start_byte && a.end_byte == b.end_byte)
+        assert(a.name_start == b.name_start && a.name_end == b.name_end)
+        assert(a.raw == spans.feed.src[b.start_byte..b.end_byte])
+        if b.kind == "open" && b.tag == "td" {
+            let attrs = spans.feed.src[b.name_end..b.end_byte-1]
+            let cls = htmltokens.attribute(attrs,"class") ?? fail std.NotFound {}
+            assert(cls == "x&amp;y" && a.attributes[0].value == "x&y")
+        }
+        count += 1
+    }
+    assert(count > 10 && spans.next().is_none() && !spans.failed && !full.failed)
+}
