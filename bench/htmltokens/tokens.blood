@@ -1,0 +1,230 @@
+namespace htmltokens;
+
+// Half-open byte ranges in the original UTF-8 input. For tags, start..end
+// names the tag, end..after-1 holds raw attributes. No entity decoding.
+pub const TEXT: u32 = 0
+pub const OPEN: u32 = 1
+pub const CLOSE: u32 = 2
+pub const EMPTY: u32 = 3
+pub const DECL: u32 = 4
+pub const INCOMPLETE: u32 = 5
+pub const OVERFLOW: u32 = 6
+
+@derive(Copy)
+pub struct Token { kind: u32, start: u64, end: u64, after: u64 }
+@derive(Copy)
+pub struct Attribute { key: u64, end: u64, first: u64, last: u64, after: u64 }
+
+pub struct Cursor {
+    at: u64 = 0, raw: str = "",
+    // The existing web extraction contract treats datalist as opaque.
+    // Plain HTML and the mail walker keep its child markup.
+    opaque_datalist: bool = false, diagnostics: bool = false,
+}
+
+pub fn space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+}
+
+priv fn delimiter(c: u8) -> bool { c == 62 || c == 47 || space(c) }
+
+pub fn matches(src: [u8], pos: u64, word: str) -> bool {
+    if pos > src.len() || word.len() > src.len()-pos { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(src[pos+i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+pub fn raw_name(src: [u8], start: u64, end: u64) -> str {
+    let len = end - start
+    if len < 3 || len > 9 { return "" }
+    let first = std.text.ascii_lower(src[start])
+    let name = match first {
+        's' => if len == 5 { "style" } else { "script" }
+        't' => if len == 5 { "title" } else { "textarea" }
+        'i' => "iframe"
+        'n' => if len == 7 { "noembed" } else if matches(src,start,"noscript") { "noscript" } else { "noframes" }
+        'p' => "plaintext"
+        'x' => "xmp"
+        _ => return ""
+    }
+    if len == name.len() && matches(src,start,name) { name } else { "" }
+}
+
+pub fn skip_declaration(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() || src.len()-pos < 2 { return src.len() }
+    let comment = matches(src, pos, "<!--")
+    let i = pos + 2
+    while i < src.len() {
+        if src[i] == 62 && (!comment || (src[i - 1] == 45 && src[i - 2] == 45) ||
+            (i >= pos+5 && src[i-1] == 33 && src[i-2] == 45 && src[i-3] == 45)) {
+            return i + 1
+        }
+        i += 1
+    }
+    i
+}
+
+pub fn skip_space(src: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < src.len() && space(src[i]) { i += 1 }
+    i
+}
+
+pub fn read_attr(src: [u8], key: u64) -> Attribute {
+    let n = src.len()
+    let i = key+1
+    while i < n && !delimiter(src[i]) && src[i] != 61 { i += 1 }
+    let end = i
+    i = skip_space(src,i)
+    let a = i
+    let b = i
+    if i < n && src[i] == 61 {
+        i = skip_space(src,i+1)
+        if i < n && (src[i] == 34 || src[i] == 39) {
+            let quote = src[i]
+            i += 1
+            a = i
+            i = std.bytes.find_byte(src,i,n,quote)
+            b = i
+            if i < n { i += 1 }
+        } else {
+            a = i
+            while i < n && src[i] != 62 && !space(src[i]) { i += 1 }
+            b = i
+        }
+    }
+    Attribute { key, end, first:a, last:b, after:i }
+}
+
+// Search an attribute slice, preserving missing versus present-but-empty.
+pub fn attribute(src: str, name: str) -> Option<view str> from { src } {
+    let i: u64 = 0
+    while i < src.len() {
+        i = skip_space(src,i)
+        if i == src.len() || src.byte(i) == 62 { break }
+        if src.byte(i) == 47 { i += 1; continue }
+        let a = read_attr(src,i)
+        if std.text.eq_ignore_ascii_case(src[a.key..a.end],name) { return .Some(src[a.first..a.last]) }
+        i = a.after
+    }
+    .None
+}
+
+priv fn record(mut out: Vec<u32>, kind: u32, start: u64, end: u64, count: u64) {
+    out.push(kind)
+    out.push(start.to_u32())
+    out.push(end.to_u32())
+    out.push(count.to_u32())
+}
+
+// limit == 0 is the streaming path. A nonzero limit requests an indexed
+// tape and includes attributes in the same scan, without a second pass.
+priv fn read(mut c: Cursor, src: [u8], mut out: Vec<u32>, limit: u64) -> Token {
+    let n = src.len()
+    let i = c.at
+    while i+1 < n {
+        if src[i] != 60 { i = std.bytes.find_byte(src,i,n,60) }
+        if i+1 >= n { break }
+        let next = src[i+1]
+        if !c.raw.is_empty() {
+            let end = i+2+c.raw.len()
+            if next != 47 || end >= n || !delimiter(src[end]) || !matches(src,i+2,c.raw) {
+                i += 1
+                continue
+            }
+        } else if next != 47 && next != 33 && next != 63 && !std.text.is_ascii_alpha(next) {
+            i += 1
+            continue
+        }
+        if i != c.at { break }
+        if next == 33 || next == 63 {
+            c.at = skip_declaration(src,i)
+            return Token { kind:DECL, start:i, end:c.at, after:c.at }
+        }
+        let closing = next == 47
+        let start = i + if closing { 2 } else { 1 }
+        i = start
+        while i < n && !delimiter(src[i]) { i += 1 }
+        let end = i
+        let kind = if closing { CLOSE } else { OPEN }
+        let header = out.len()
+        if limit > 0 { record(mut out,kind,start,end,0) }
+        while i < n {
+            i = skip_space(src,i)
+            if i == n || src[i] == 62 { break }
+            if src[i] == 47 {
+                if i+1 < n && src[i+1] == 62 && !closing { kind = EMPTY }
+                i += 1
+                continue
+            }
+            let a = read_attr(src,i)
+            if limit > 0 {
+                if out.len() >= limit { return Token { kind:OVERFLOW,start,end,after:i } }
+                record(mut out,a.key.to_u32(),a.end,a.first,a.last)
+            }
+            i = a.after
+        }
+        if i == n {
+            let first = c.at
+            c.at = n
+            return Token { kind:INCOMPLETE, start:first, end:n, after:n }
+        }
+        if limit > 0 {
+            if kind == EMPTY { out[header] = kind }
+            let count = (out.len()-header-4)/4
+            if count > 0 { out[header+3] = count.to_u32() }
+        }
+        if kind != CLOSE {
+            c.raw = if c.opaque_datalist && end-start == 8 && matches(src,start,"datalist") {
+                "datalist"
+            } else { raw_name(src,start,end) }
+        } else { c.raw = "" }
+        c.at = i+1
+        return Token { kind, start, end, after:c.at }
+    }
+    let start = c.at
+    c.at = if i+1 >= n { n } else { i }
+    Token { kind:TEXT, start, end:c.at, after:c.at }
+}
+
+// Always pass the same input for the lifetime of a cursor.
+pub fn Cursor.next(mut c: Cursor, src: str) -> Option<Token> {
+    c.next_bytes(src)
+}
+
+pub fn Cursor.next_bytes(mut c: Cursor, src: [u8]) -> Option<Token> {
+    if c.at >= src.len() { return .None }
+    let unused: Vec<u32> = []
+    .Some(read(mut c,src,mut unused,0))
+}
+
+// Four words per token followed by four words per attribute.
+// On overflow discard the tape. A truncated final tag is ignored.
+pub fn tokenize(src: [u8], mut out: Vec<u32>, preserve: bool, limit: u64) -> bool {
+    if !out.is_empty() || src.len() > 4294967295 || limit < 4 || limit%4 != 0 { return false }
+    let c = Cursor {}
+    c.batch(src,mut out,preserve,limit,limit) && c.at == src.len()
+}
+
+// Fill one reusable tape. Finish a complete tag even if its attributes
+// cross the batch target. The remaining document budget is a hard limit.
+pub fn Cursor.batch(mut c: Cursor, src: [u8], mut out: Vec<u32>, preserve: bool, limit: u64, target: u64) -> bool {
+    if !out.is_empty() || src.len() > 4294967295 || target == 0 || limit%4 != 0 { return false }
+    while c.at < src.len() && out.len() < target {
+        let header = out.len()
+        if header >= limit { return false }
+        let t = read(mut c,src,mut out,limit)
+        if t.kind == OVERFLOW { return false }
+        if t.kind == INCOMPLETE {
+            out.truncate(header)
+            if c.diagnostics { record(mut out,t.kind,t.start,t.end,0) }
+            return true
+        }
+        if t.kind == TEXT || (preserve && t.kind == DECL) {
+            record(mut out,t.kind,t.start,t.end,0)
+        }
+    }
+    true
+}
