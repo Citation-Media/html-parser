@@ -1,7 +1,5 @@
-import { filterPlugin } from "@mdream/js/plugins";
+import { parseHtml, parseHtmlSync } from "@citation-media/html-parser";
 import { describe, expect, test } from "vitest";
-
-import { parseHtml, parseHtmlSync } from "../src/index.ts";
 
 const url = "https://example.com/guides/start/";
 const html = `<main><h1>Grüße &amp; 👩‍💻</h1>
@@ -13,23 +11,21 @@ const html = `<main><h1>Grüße &amp; 👩‍💻</h1>
 describe("Markdown", () => {
   test("uses the page URL for relative links and images with defaults or custom options", async () => {
     await Promise.all(
-      [true, { plugins: [filterPlugin({ include: ["main"] })] }].map(
-        async (markdown) => {
-          const result = parseHtmlSync(html, { markdown, url });
-          expect(result.markdown).toContain(
-            "[Next](https://example.com/guides/start/next/?page=2&lang=de)"
-          );
-          expect(result.markdown).toContain(
-            "[Other](https://example.com/guides/other/)"
-          );
-          expect(result.markdown).toContain(
-            "![Müller](https://example.com/guides/start/image.webp)"
-          );
-          expect(
-            await parseHtml(new Response(html), { markdown, url })
-          ).toEqual(result);
-        }
-      )
+      [true, { include: "main" }].map(async (markdown) => {
+        const result = parseHtmlSync(html, { markdown, url });
+        expect(result.markdown).toContain(
+          "[Next](https://example.com/guides/start/next/?page=2&lang=de)"
+        );
+        expect(result.markdown).toContain(
+          "[Other](https://example.com/guides/other/)"
+        );
+        expect(result.markdown).toContain(
+          "![Müller](https://example.com/guides/start/image.webp)"
+        );
+        expect(await parseHtml(new Response(html), { markdown, url })).toEqual(
+          result
+        );
+      })
     );
   });
 

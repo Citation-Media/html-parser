@@ -1,0 +1,323 @@
+namespace htmlparser;
+
+// Source syntax that gets dropped by recovery does not end a text node.
+// Visible text, AST continuity and layout each need their own markers.
+@derive(Copy)
+pub struct TextRun {
+    active: bool = false, visible: bool = false, joined: bool = false,
+    measured: bool = false, space: bool = false, tail: u64 = 0,
+}
+
+// Position estimates count trim(collapse(node)). Delay the UTF-16 length
+// of trailing Unicode whitespace until another non-space arrives. Only
+// consecutive collapsible ASCII spaces coalesce across a boundary.
+priv fn measure_piece(mut p: Page, piece: str) {
+    if !p.run.active { p.flow += length(std.text.trim_view(piece)); return }
+    let start = if !p.run.measured { piece.len()-std.text.trim_start_view(piece).len() }
+        else if p.run.space && piece.starts_with(" ") { 1u64 } else { 0u64 }
+    if start == piece.len() { return }
+    p.run.space = piece.ends_with(" ")
+    let end = std.text.trim_end_view(piece).len()
+    if end > start {
+        p.flow += p.run.tail + length(piece[start..end])
+        p.run.measured = true
+        p.run.tail = length(piece[end..piece.len()])
+    } else { p.run.tail += length(piece[start..piece.len()]) }
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+priv fn field(a: Map<str, str>, key: str) -> str { a.get(key) ?? "" }
+
+priv fn optional(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+priv fn one_of(s: str, words: str) -> bool {
+    !s.is_empty() && !s.contains(" ") && words.contains(" $s ")
+}
+
+priv fn word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && !space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn has_word(s: str, word: str) -> bool {
+    let i = skip_space(s,0)
+    while i < s.len() {
+        let end = word_end(s,i)
+        if s[i..end] == word { return true }
+        i = skip_space(s,end)
+    }
+    false
+}
+
+// Public lengths and caps use JavaScript UTF-16 code units.
+priv fn length(s: str) -> u64 {
+    if std.text.is_ascii(s) { return s.len() }
+    // In a valid UTF-8 string every non-continuation byte contributes
+    // one unit, and a four-byte lead contributes a second. Each byte
+    // is independent even if a scalar crosses a lane boundary.
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let at: u64 = 0
+    let mask = std.simd.u8x16.splat(192)
+    let continuation = std.simd.u8x16.splat(128)
+    let four = std.simd.u8x16.splat(240)
+    while at+16 <= bytes.len() {
+        let b = std.simd.u8x16.load(bytes,at)
+        n -= ((b & mask) == continuation).bitmask().popcount().to_u64()
+        n += (b >= four).bitmask().popcount().to_u64()
+        at += 16
+    }
+    for b in bytes[at..bytes.len()] {
+        if (b & 192) == 128 { n -= 1 }
+        else if b >= 240 { n += 1 }
+    }
+    n
+}
+
+priv fn limit_end(s: str, cap: u64) -> u64 {
+    if s.len() <= cap { return s.len() }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && n < cap {
+        let w = std.text.scalar_len(s.byte(i))
+        n += if w == 4 { 2 } else { 1 }
+        if n > cap { break }
+        i += w
+    }
+    i
+}
+
+priv fn limit(s: str, cap: u64) -> str { s[0..limit_end(s,cap)].clone() }
+
+// A span with no control bytes or adjacent spaces needs no whitespace
+// normalization. Markdown can test for brackets and backslashes as well.
+// The carry bit joins the last space of a lane to the first of the next.
+@overflow(wrap)
+priv fn unchanged_text(bytes: [u8], markdown: bool) -> bool {
+    let blank = std.simd.u8x16.splat(32)
+    let carry: u32 = 0
+    let at: u64 = 0
+    while at+16 <= bytes.len() {
+        let b = std.simd.u8x16.load(bytes,at)
+        let spaces = (b == blank).bitmask()
+        if (spaces & ((spaces << 1) | carry)) != 0 { return false }
+        carry = spaces >> 15
+        let special = b < blank
+        if markdown { special = special | std.simd.u8x16.in_range(b,91,93) }
+        if special.any() { return false }
+        at += 16
+    }
+    for c in bytes[at..bytes.len()] {
+        if c < 32 || (c == 32 && carry != 0) || (markdown && c >= 91 && c <= 93) { return false }
+        carry = if c == 32 { 1 } else { 0 }
+    }
+    true
+}
+
+priv fn collapse(s: str) -> str {
+    let result = ""
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if space(bytes[i]) {
+            if bytes[i] == 32 && (i+1 == bytes.len() || !space(bytes[i+1])) {
+                i += 1
+                continue
+            }
+            result.push(s[start..i])
+            result.push(" ")
+            i = skip_space(bytes, i)
+            start = i
+        } else { i += 1 }
+    }
+    result.push(s[start..s.len()])
+    result
+}
+
+priv fn normalized_spaces(s: str) -> str {
+    // Keep ordinary Unicode text on the same path as ASCII. Only soft hyphens,
+    // zero-width spaces and non-breaking spaces need normalization first.
+    if !std.text.is_ascii(s) && (s.contains("­") || s.contains("​") || s.contains(" ")) {
+        collapse(s.replace("­","").replace("​","").replace(" "," "))
+    } else { collapse(s) }
+}
+
+priv fn clean(s: str) -> str {
+    let val = normalized_spaces(s)
+    if val.starts_with(" ") || val.ends_with(" ") { return val.trim() }
+    val
+}
+
+// A selector exposes at most 2,000 UTF-16 units. Even three bytes per
+// unit plus a scalar boundary fit in this prefix. Keep the final scalar
+// too, since the decision to trim depends on the very end of the field.
+priv fn selection_edges(mut out: str, part: str) {
+    if part.len() <= 6008 { out.push(part); return }
+    out.push(part[0..part.floor_char_boundary(6004)])
+    out.push(part[part.floor_char_boundary(part.len()-1)..part.len()])
+}
+
+priv fn capture_selection(mut f: Frame, text: str) {
+    let i: u64 = 0
+    while i < text.len() && !f.selected_done {
+        let end = text.floor_char_boundary(std.num.min(text.len(),i+24576-f.selected_text.len()))
+        f.selected_text.push(text[i..end])
+        i = end
+        if f.selected_text.len() <= 20000 { continue }
+        let val = normalized_spaces(f.selected_text)
+        let start = val.len()-std.text.trim_start_view(val).len()
+        let stop = std.num.max(start,std.text.trim_end_view(val).len())
+        if stop-start > 6004 && (start == 0 || val.starts_with(" ")) {
+            f.selected_text = limit(val[start..stop].clone(),2000)
+            f.selected_done = true
+            return
+        }
+        // A non-ASCII space at the start is retained unless a later
+        // ASCII space triggers trim. Preserve both possible prefixes.
+        f.selected_text = ""
+        selection_edges(mut f.selected_text,val[0..start])
+        selection_edges(mut f.selected_text,val[start..stop])
+        selection_edges(mut f.selected_text,val[stop..val.len()])
+    }
+}
+
+// Match trimStart on the visible-text boundary only. NBSPs and other
+// non-ASCII spaces inside a line remain part of the original text.
+priv fn visible_start(piece: str) -> u64 {
+    if piece.is_empty() || (piece.byte(0) > 32 && piece.byte(0) < 128) { return 0 }
+    let at: u64 = 0
+    for ch in piece.chars() {
+        if !((ch >= 9 && ch <= 13) || ch == 32 || ch == 160 || ch == 5760 ||
+            (ch >= 8192 && ch <= 8202) || ch == 8232 || ch == 8233 || ch == 8239 ||
+            ch == 8287 || ch == 12288 || ch == 65279) { break }
+        at += std.text.scalar_len(piece.byte(at))
+    }
+    at
+}
+
+priv fn add_text(mut p: Page, raw: str, cap: u64) {
+    let start: u64 = 0
+    let separate = false
+    if p.run.visible {
+        // Within one node only collapsible ASCII whitespace coalesces.
+        // A non-breaking space following a chunk boundary is still data.
+        if p.trailing && raw.starts_with(" ") { start = 1 }
+    } else if p.text.length == 0 || p.trailing {
+        start = visible_start(raw)
+    } else { separate = p.at_block && !raw.starts_with(" ") }
+    let piece = raw[start..raw.len()]
+    if piece.is_empty() && !separate { return }
+    if separate {
+        if p.text.length < cap { p.text.content.push(" ") }
+        p.text.length += 1
+    }
+    if p.run.active { p.run.visible = true }
+    p.at_block = false
+    p.trailing = piece.is_empty() || piece.ends_with(" ")
+    if p.text.length < cap {
+        p.text.content.push(piece[0..limit_end(piece,cap-p.text.length)])
+    }
+    p.text.length += length(piece)
+}
+
+priv fn readers(tag: str, a: Attrs) -> bool {
+    tag != "main" && attr(a, "role") != "main" && (a.contains("inert") || attr(a, "aria-hidden") == "true")
+}
+
+priv fn hidden_mark(tag: str, a: Attrs) -> bool {
+    if a.entries.is_empty() { return tag == "template" || tag == "dialog" }
+    if tag == "template" || (tag == "dialog" && !a.contains("open")) || a.contains("hidden") { return true }
+    if readers(tag,a) { return true }
+    if a.get_view("style") is .Some(style) && style.len() >= 12 {
+        let css = lower(collapse(style)).replace(" ", "")
+        return css.contains("display:none") || css.contains("visibility:hidden")
+    }
+    false
+}
+
+priv fn has_part(s: str, words: [str]) -> bool {
+    for w in words { if s.contains(w) { return true } }
+    false
+}
+
+priv fn boundary(c: u8) -> bool { c == 45 || c == 95 || space(c) }
+
+priv fn class_part(s: str, words: [str]) -> bool {
+    for word in words {
+        let start: u64 = 0
+        while start < s.len() {
+            let at = s.find_from(word,start) catch { std.NotFound { .. } => break }
+            let end = at + word.len()
+            if (at == 0 || boundary(s.byte(at-1))) && (end == s.len() || boundary(s.byte(end))) { return true }
+            start = end
+        }
+    }
+    false
+}
+
+priv fn open_scope(mut p: Page, opts: Options, tag: str, a: Attrs, parent: Scope, skip: bool) -> Scope {
+    let s = parent
+    let has_attrs = !a.entries.is_empty()
+    s.head = parent.head || tag == "head"
+    if opts.markdown && (opts.main_only || opts.content_only) {
+        s.main = parent.main || tag == "main" || (has_attrs && attr(a,"role") == "main")
+    }
+    s.template = parent.template || tag == "template"
+    if opts.meta || opts.head { s.svg = parent.svg || tag == "svg" }
+    if opts.forms { s.in_field = parent.in_field || tag == "select" || tag == "textarea" }
+    s.invisible = parent.invisible || skip || tag == "head"
+    if opts.markdown && opts.content_only {
+        s.pre = parent.pre || tag == "pre"
+        s.md_content = parent.md_content || s.main || tag == "article"
+        if !s.invisible && !parent.md_excluded { s.md_excluded = md_exclude(tag,a,parent,opts) }
+    }
+    if !opts.selector_hidden.is_empty() && !parent.default_hidden {
+        s.default_hidden = hidden_mark(tag,a)
+    }
+    if opts.hidden || opts.positions {
+        if opts.inspect {
+            let own = hidden_mark(tag,a)
+            p.inspect.push(Selected { tag: tag.clone(), attributes: a.as_map(), hidden: .Some(own) })
+            s.hidden = parent.hidden || own
+        } else if opts.template_only {
+            s.hidden = s.template
+        } else if !parent.hidden {
+            s.hidden = if p.element < opts.decisions.len() { opts.decisions[p.element] } else { hidden_mark(tag,a) }
+        }
+        if opts.positions {
+            s.skipped = parent.skipped || skip || s.hidden
+            s.fixed = parent.fixed || tag == "header"
+            s.navigation = parent.navigation || tag == "nav" || tag == "header"
+            if has_attrs && !s.skipped && a.get_cloned("class") is .Some(cls) {
+                let hints = class_hints(mut p,cls)
+                s.skipped = s.skipped || hints.skip
+                s.fixed = s.fixed || hints.fixed
+                s.carousel = s.carousel || hints.carousel
+            }
+            if has_attrs && !s.skipped && a.get_view("id") is .Some(id) {
+                let hints = layout_hints(id,false)
+                s.fixed = s.fixed || hints.fixed
+                s.carousel = s.carousel || hints.carousel
+            }
+        }
+    }
+    p.element += 1
+    s
+}
+
+priv fn marked(opts: Options, s: Scope) -> Option<bool> {
+    if opts.hidden { .Some(s.hidden) } else { .None }
+}
+
+priv fn position(spot: Spot, total: u64) -> str {
+    if spot.skipped { return "hidden" }
+    if spot.carousel { return "unknown" }
+    if spot.text < 200 && spot.images == 0 { return "first-screen" }
+    if !spot.fixed && spot.text >= 1500 && spot.text * 4 >= total { return "below" }
+    "unknown"
+}

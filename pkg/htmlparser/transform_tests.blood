@@ -1,0 +1,95 @@
+namespace htmlparser;
+
+priv fn transform_check(input: str, expected: str, rules: Vec<TransformRule>) fails { InvalidSelector, InvalidTransform } {
+    for step in [1u64,5u64,100000u64] {
+        let w = transformer(rules)?
+        let out = ""
+        let i: u64 = 0
+        while i < input.len() {
+            let at = input.floor_char_boundary(std.num.min(input.len(),i+step))
+            if at == i { at += std.text.scalar_len(input.byte(i)) }
+            w.push(input[i..at],false)
+            while w.next() is .Some(chunk) { out.push(chunk) }
+            i = at
+        }
+        w.push("",true)
+        while w.next() is .Some(chunk) { out.push(chunk) }
+        assert(w.status == 0)
+        assert(out == expected)
+    }
+}
+
+test "stream transforms preserve unmatched HTML verbatim and match original decoded attributes" {
+    let rules: Vec<TransformRule> = [
+        TransformRule { selector:"main > .ad, [data-kind='a&b']",remove:true },
+        TransformRule { selector:"b",unwrap:true },
+        TransformRule { selector:"a",replace_text:.Some("ø&<\"'") },
+    ]
+    transform_check("<!doctype html><!-- hi --><main><b>🦊 &lt;</b><DIV class=ad><div>hide</div></DIV><a href='>'>link <i>label</i></a><p data-kind='a&amp;b'>hide</p></main></extra><end",
+        "<!doctype html><!-- hi --><main>🦊 &lt;<a href='>'>ø&amp;&lt;&quot;&#39;</a></main></extra><end",rules)?
+    transform_check("<script>if(a<b){x='<b>'}</script><b>x</b><svg><path/><![CDATA[<b>]]></svg>",
+        "<script>if(a<b){x='<b>'}</script>x<svg><path/><![CDATA[<b>]]></svg>",rules)?
+}
+
+test "stream transforms use original sibling positions, implied closes and first match" {
+    transform_check("<ul><li class=x>one<li><b>two</b><li>three</ul><b>end</b>",
+        "<ul><li>second<li>three</ul>end",[
+        TransformRule {selector:"li.x",remove:true},
+        TransformRule {selector:"ul>li:nth-of-type(2)",replace_text:.Some("second")},
+        TransformRule {selector:"li:nth-child(2)",remove:true},
+        TransformRule {selector:"b",unwrap:true},
+    ])?
+}
+
+test "stream transforms replace duplicate attributes once and preserve untouched quoting" {
+    let attrs: Map<str,str> = Map.new()
+    attrs.insert("title","<&\"")
+    transform_check("<IMG title=a TItle=\"b\" disabled class = 'z>y'  />",
+        "<IMG class = 'z>y'  title=\"&lt;&amp;&quot;\"/>",[
+        TransformRule {selector:"img",set_attributes:attrs,remove_attributes:["disabled"]},
+    ])?
+}
+
+test "stream transforms are demand driven and reject unsafe or conflicting edits" {
+    let w = transformer([TransformRule {selector:"i",remove:true}])?
+    w.push("<p>ready</p><i>hide",false)
+    assert(w.next() == .Some("<p>ready</p>"))
+    assert(w.next().is_none())
+    w.push("</i>more",true)
+    assert(w.next() == .Some("more"))
+    let bad: Map<str,str> = Map.new()
+    bad.insert("x=y","1")
+    for rule in [
+        TransformRule {selector:".ad",set_attributes:bad},
+        TransformRule {selector:".ad",unwrap:true,remove:true},
+        TransformRule {selector:".ad"},
+    ] {
+        let _ = transformer([rule.clone()]) catch { InvalidTransform { .. } => continue, InvalidSelector { .. } => { assert(false); return } }
+        assert(false)
+    }
+    for tag in ["script","style","img","plaintext"] {
+        let bad_target = transformer([TransformRule {selector:tag.clone(),replace_text:.Some("x")}])?
+        bad_target.push("<$tag>",true)
+        assert(bad_target.next().is_none() && bad_target.status == -5)
+    }
+}
+
+test "stream edits cannot join attributes or consume the self closing slash" {
+    let rules: Vec<TransformRule> = [TransformRule {selector:"*",remove_attributes:["drop"]}]
+    transform_check("<p a=1 drop='2'c=x><p drop='2'c=x><P drop=1 c=x>",
+      "<p a=1 c=x><p c=x><P c=x>",rules)?
+    transform_check("<svg><path d=M drop='x'/><path d='M' drop='1'/><path drop='1'/></svg>",
+      "<svg><path d=M /><path d='M'/><path/></svg>",rules)?
+}
+
+test "unwrapping raw and escapable raw text would turn text into markup" {
+    for tag in ["style","script","textarea","title","plaintext"] {
+        let w = transformer([TransformRule {selector:tag.clone(),unwrap:true}])?
+        w.push("<$tag><b>x</b></$tag>",true)
+        assert(w.next().is_none() && w.status == -5)
+    }
+}
+
+test "transform closes mismatched headings like the audit tree" {
+    transform_check("<h1>hidden</h2>visible", "visible", [TransformRule {selector:"h1",remove:true}])?
+}

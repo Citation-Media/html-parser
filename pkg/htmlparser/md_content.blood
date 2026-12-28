@@ -1,0 +1,169 @@
+namespace htmlparser;
+
+// Isolated from normal Markdown rendering. Keep only the state for open
+// elements, without retaining source slices or a copy of the document.
+pub struct MarkdownState {
+    language: str = "", html_depth: u64 = 0, cell_depth: u64 = 0,
+    links: Vec<str> = [], marks: Vec<str> = [], active: u64 = 0,
+    image: bool = false,
+}
+
+priv fn md_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+// An entity-looking substring left after HTML decoding must survive a
+// second interpretation by a Markdown reader.
+priv fn md_reference(s: str, pos: u64) -> bool {
+    let i = pos
+    if i < s.len() && s.byte(i) == 35 {
+        i += 1
+        let hex = matches(s,i,"x")
+        if hex { i += 1 }
+        let start = i
+        while i < s.len() && (if hex { hex_digit(s.byte(i)) } else { md_digit(s.byte(i)) }) { i += 1 }
+        // CommonMark §2.5 admits 1–6 hex or 1–7 decimal digits.
+        if i == start || i-start > (if hex { 6 } else { 7 }) { return false }
+        return i < s.len() && s.byte(i) == 59
+    }
+    // The projected tree stores decoded text, so protect only names that
+    // could decode again. A literal ampersand in an acronym stays intact.
+    while i < s.len() && i-pos < html.MAX_ENTITY_NAME_LEN && std.text.is_ascii_alnum(s.byte(i)) { i += 1 }
+    if i == pos || i == s.len() || s.byte(i) != 59 { return false }
+    // Exact names only. A legacy prefix such as "copy" in "&copyMore;"
+    // must not change the Markdown. The longest value is two scalars.
+    let value: [u8; 6] = [0; 6]
+    assert value.len() == html.MAX_ENTITY_UTF8_LEN
+    html.named_entity_into(s[pos..i],mut value) > 0
+}
+
+priv fn md_literal(s: str) -> str {
+    let start: u64 = 0
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 60 && i+1 < s.len() {
+            let next = s.byte(i+1)
+            if !alpha(next) && next != 47 && next != 33 && next != 63 { continue }
+        } else if c != 38 || !md_reference(s,i+1) { continue }
+        out.push(s[start..i])
+        out.push("\\")
+        start = i
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+priv fn md_html_text(s: str) -> str {
+    // Markdown's inline HTML preserves quotes in text. html.escape_text
+    // also encodes both quote characters for insertion into attributes.
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+}
+
+priv fn md_language(a: Attrs) -> str {
+    if a.get_view("class") is .Some(classes) {
+        for name in std.text.split_whitespace(classes) {
+            if name.starts_with("language-") && name.len() > 9 && !name.contains("`") {
+                return name[9..name.len()].clone()
+            }
+        }
+    }
+    ""
+}
+
+// Wait for visible content before emitting emphasis. Icon fonts commonly
+// use empty <i> elements, which must not create spurious formatting.
+priv fn md_open_marks(mut p: Page) {
+    while p.md_content_state.active < p.md_content_state.marks.len() {
+        p.md.push(p.md_content_state.marks[p.md_content_state.active])
+        p.md_content_state.active += 1
+    }
+}
+
+priv fn md_mark(mut p: Page, tag: str, opening: bool) -> bool {
+    let marker = if tag == "i" || tag == "em" { "*" }
+        else if tag == "strong" || tag == "b" { "**" }
+        else if tag == "del" || tag == "strike" || tag == "s" { "~~" }
+        else { return false }
+    if opening { p.md_content_state.marks.push(marker) }
+    else if !p.md_content_state.marks.is_empty() {
+        let n = p.md_content_state.marks.len()
+        if p.md_content_state.active == n {
+            p.md.push(marker)
+            p.md_content_state.active -= 1
+        }
+        p.md_content_state.marks.truncate(n-1)
+    }
+    true
+}
+
+priv fn md_destination(mut p: Page, a: Attrs) -> str {
+    let ref = attr(a,"href").trim()
+    if ref.starts_with("#") { return ref }
+    let url = if p.md_origin is .Some(base) { absolute(base,ref) } else { resolve(mut p,ref) }
+    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") ||
+       url.starts_with("tel:") { return url }
+    ""
+}
+
+priv fn md_content_link(mut p: Page, f: Frame, opening: bool) {
+    if opening {
+        md_open_marks(mut p)
+        if p.md_last_anchor { md_space(mut p.md) }
+        if p.md_content_state.image && !p.md.ends_with(" ") { p.md.push(" ") }
+        p.md_content_state.image = false
+        p.md_last_anchor = false
+        let prefix = std.mem.replace(mut p.md,"")
+        p.md_content_state.links.push(prefix)
+        return
+    }
+    let prefix = p.md_content_state.links.pop() catch { std.NotFound { .. } => return }
+    let body = std.mem.replace(mut p.md,move prefix)
+    let label = body.trim()
+    if label.is_empty() && !p.md_content_state.image {
+        let title = attr(f.attrs,"title")
+        let fallback = if title.is_empty() { attr(f.attrs,"aria-label") } else { title }
+        label = md_literal(escape_label(clean(fallback)))
+    }
+    p.md_content_state.image = false
+    if label.is_empty() { return }
+    p.md_last_anchor = true
+    let html = p.md_content_state.html_depth > 0
+    // A closing bracket in the source label prevents the simple tidy
+    // projection from unwrapping it reliably. Keep the escaped link intact.
+    if html || label.contains("]") {
+        let href = md_destination(mut p,f.attrs)
+        if !href.is_empty() {
+            if html {
+                let escaped = md_html_text(href).replace("\"","&quot;")
+                p.md.push("<a href=\"$escaped\">$label</a>")
+            } else {
+                let url = md_escape_url(href)
+                p.md.push("[$label]($url)")
+            }
+            return
+        }
+    }
+    p.md.push(label)
+}
+
+// Preserve semantics which have no Markdown counterpart. Recreate only
+// these fixed tags, never arbitrary source attributes or event handlers.
+priv fn md_wrapper(mut p: Page, tag: str, opening: bool) -> bool {
+    if tag == "details" || tag == "summary" || tag == "address" ||
+       (tag == "table" && p.md_content_state.cell_depth > 0) {
+        if opening {
+            md_break(mut p.md)
+            p.md.push("<$tag>")
+            p.md_content_state.html_depth += 1
+        } else if p.md_content_state.html_depth > 0 {
+            p.md_content_state.html_depth -= 1
+            p.md.push("</$tag>")
+            md_break(mut p.md)
+        }
+        return true
+    }
+    if tag == "br" && p.md_content_state.html_depth > 0 {
+        if opening { p.md.push("<br>") }
+        return true
+    }
+    false
+}

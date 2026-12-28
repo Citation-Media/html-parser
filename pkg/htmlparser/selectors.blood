@@ -1,0 +1,267 @@
+namespace htmlparser;
+
+// A chain runs from the outermost ancestor to the element being tested.
+pub struct Condition {
+    key: str, op: str, value: str = "", insensitive: bool = false,
+    a: i64 = 0, b: i64 = 0,
+}
+pub struct Step { direct: bool, tests: Vec<Condition> = [], excludes: Vec<Vec<Condition>> = [] }
+pub struct Chain { steps: Vec<Step> = [] }
+@derive(Copy)
+pub enum RuleTarget { Select, Context, MarkdownInclude, MarkdownExclude }
+pub struct Rule { key: str, group: u64 = 0, target: RuleTarget, typed: bool = false, visibility: str = "", chains: Vec<Chain> = [] }
+
+priv fn hex_digit(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn identifier(s: str, mut i: u64) -> str {
+    let name = ""
+    let start = i
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 {
+            name.push(s[start..i])
+            i += 1
+            if i == s.len() { return "" }
+            let at = i
+            while i < s.len() && i-at < 6 && hex_digit(s.byte(i)) { i += 1 }
+            if at == i {
+                i += std.text.scalar_len(s.byte(i))
+                name.push(s[at..i])
+            } else {
+                let code = std.num.parse_u64_radix(s[at..i],16) ?? 0
+                if code == 0 || code > 1114111 || (code >= 55296 && code <= 57343) { return "" }
+                name.push(std.text.from_scalar(code.to_u32()))
+                if i < s.len() && space(s.byte(i)) { i += 1 }
+            }
+            start = i
+        } else if c >= 128 || alpha(c) || c == 45 || c == 95 || (c >= 48 && c <= 57) {
+            i += 1
+        } else { break }
+    }
+    name.push(s[start..i])
+    name
+}
+
+priv fn enclosed(s: str, mut i: u64, end: u8) -> str {
+    i += 1
+    let start = i
+    let quote: u8 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == 92 && i < s.len() { i += 1 }
+        else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 39 || c == 34 { quote = c }
+        else if c == end { return s[start..i-1].trim() }
+    }
+    ""
+}
+
+priv fn attribute_condition(s: str) -> Option<Condition> {
+    let eq = s.find("=") ?? s.len()
+    if eq == 0 { return .None }
+    if eq == s.len() { return .Some(Condition { key:lower(s), op:"exists" }) }
+    let prev = s.byte(eq-1)
+    let start = if prev == 126 || prev == 124 || prev == 94 || prev == 36 || prev == 42 { eq-1 } else { eq }
+    let key = lower(s[0..start].trim())
+    let value = s[eq+1..s.len()].trim()
+    let ins = lower(value).ends_with(" i")
+    if ins || lower(value).ends_with(" s") { value = value[0..value.len()-2].trim() }
+    if value.is_empty() || key.is_empty() { return .None }
+    if value.byte(0) == 39 || value.byte(0) == 34 {
+        if value.len() < 2 || value.byte(value.len()-1) != value.byte(0) { return .None }
+        value = value[1..value.len()-1].clone()
+    }
+    .Some(Condition { key:key, op:s[start..eq+1].clone(), value:if ins { lower(value) } else { value }, insensitive:ins })
+}
+
+priv fn nth_number(raw: str) -> Option<i64> {
+    let s = std.text.strip_prefix(raw,"+") ?? raw.clone()
+    if s.len() > 15 { return .None }
+    let n = std.num.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn pseudo(s: str, mut i: u64) -> Option<Condition> {
+    let name = lower(identifier(s,mut i))
+    if name == "first-child" || name == "first-of-type" { return .Some(Condition { key:name, op:"pos", b:1 }) }
+    if i == s.len() || s.byte(i) != 40 { return .None }
+    let expr = enclosed(s,mut i,41)
+    if expr.is_empty() { return .None }
+    if name == "not" { return .Some(Condition { key:name, op:"not", value:expr }) }
+    if name != "nth-child" && name != "nth-of-type" { return .None }
+    let value = lower(collapse(expr)).replace(" ","")
+    if value == "odd" || value == "even" {
+        return .Some(Condition { key:name, op:"pos", a:2, b:if value == "odd" { 1 } else { 0 } })
+    }
+    let parts = value.split("n")
+    if parts.len() > 2 { return .None }
+    let a: i64 = 0
+    if parts.len() == 2 {
+        a = if parts[0] == "-" { -1 } else if parts[0] == "" || parts[0] == "+" { 1 }
+            else { nth_number(parts[0]) ?? return .None }
+    }
+    let last = parts[parts.len()-1]
+    let b: i64 = if last.is_empty() { 0 } else { nth_number(last) ?? return .None }
+    .Some(Condition { key:name, op:"pos", a:a, b:b })
+}
+
+priv fn compile_rule(s: str, key: str, target: RuleTarget) -> Option<Rule> {
+    compile_list(s,key,target,false)
+}
+
+priv fn compile_list(s: str, key: str, target: RuleTarget, nested: bool) -> Option<Rule> {
+    let rule = Rule { key:key.clone(), target:target }
+    let chain = Chain {}
+    let i = skip_space(s,0)
+    while i < s.len() {
+        let direct = s.byte(i) == 62
+        if direct && chain.steps.is_empty() { return .None }
+        if direct { i = skip_space(s,i+1) }
+        let step = Step { direct:direct }
+        while i < s.len() {
+            let c = s.byte(i)
+            if space(c) || c == 62 || c == 44 { break }
+            if c == 91 {
+                let cond = attribute_condition(enclosed(s,mut i,93)) ?? return .None
+                step.tests.push(cond)
+            } else if c == 58 {
+                i += 1
+                let cond = pseudo(s,mut i) ?? return .None
+                if cond.op == "not" {
+                    if nested { return .None }
+                    let sub = compile_list(cond.value,"",.Select,true) ?? return .None
+                    rule.typed = rule.typed || sub.typed
+                    for part in sub.chains {
+                        if part.steps.len() != 1 { return .None }
+                        step.excludes.push(part.steps[0].tests.clone())
+                    }
+                } else {
+                    if cond.op == "pos" && cond.key.ends_with("of-type") { rule.typed = true }
+                    step.tests.push(cond)
+                }
+            } else if c == 42 {
+                i += 1
+                step.tests.push(Condition {key:"",op:"*"})
+            } else {
+                if c == 35 || c == 46 { i += 1 }
+                let val = identifier(s,mut i)
+                if val.is_empty() { return .None }
+                if c == 35 { step.tests.push(Condition {key:"id",op:"=",value:val}) }
+                else if c == 46 { step.tests.push(Condition {key:"class",op:"~=",value:val}) }
+                else { step.tests.push(Condition {key:"",op:"tag",value:lower(val)}) }
+            }
+        }
+        if (step.tests.is_empty() && step.excludes.is_empty()) || chain.steps.len() >= 128 { return .None }
+        chain.steps.push(step)
+        i = skip_space(s,i)
+        if i < s.len() && s.byte(i) == 44 {
+            rule.chains.push(chain)
+            chain = Chain {}
+            i = skip_space(s,i+1)
+        }
+    }
+    if chain.steps.is_empty() { return .None }
+    rule.chains.push(chain)
+    .Some(rule)
+}
+
+priv fn condition(c: Condition, f: Frame) -> bool {
+    if c.op == "*" { return true }
+    if c.op == "tag" { return c.value == f.tag }
+    if c.op == "pos" {
+        let pos = if c.key.ends_with("of-type") { f.same } else { f.pos }
+        let d = pos.to_i64() - c.b
+        if c.a == 0 { return d == 0 }
+        return d % c.a == 0 && d / c.a >= 0
+    }
+    if !f.attrs.contains(c.key) { return false }
+    if c.op == "exists" { return true }
+    let s = attr(f.attrs,c.key)
+    if c.insensitive { s = lower(s) }
+    if c.op == "=" { return s == c.value }
+    if c.op == "|=" { return s == c.value || s.starts_with("${c.value}-") }
+    if c.value.is_empty() { return false }
+    if c.op == "~=" { return has_word(s,c.value) }
+    if c.op == "^=" { return s.starts_with(c.value) }
+    if c.op == "$$=" { return s.ends_with(c.value) }
+    s.contains(c.value)
+}
+
+priv fn compound(step: Step, f: Frame) -> bool {
+    for c in step.tests { if !condition(c,f) { return false } }
+    for excluded in step.excludes {
+        let matched = for c in excluded { if !condition(c,f) { break false } } else { true }
+        if matched { return false }
+    }
+    true
+}
+
+priv fn matches_rule(rule: Rule, stack: Vec<Frame>, f: Frame) -> bool {
+    for chain in rule.chains {
+        let j = chain.steps.len()-1
+        if !compound(chain.steps[j],f) { continue }
+        let i = stack.len()
+        while j > 0 && i > 0 {
+            i -= 1
+            if compound(chain.steps[j-1],stack[i]) { j -= 1 }
+            else if chain.steps[j].direct { break }
+        }
+        if j == 0 { return true }
+    }
+    false
+}
+
+// A virtual root counts top-level siblings without creating a matchable
+// parent. Text and comments never consume a CSS child position.
+pub struct Siblings { count: u64 = 0, priv types: NameIndex = NameIndex {} }
+
+priv fn set_position(mut siblings: Siblings, mut child: Frame, typed: bool) {
+    siblings.count += 1
+    child.pos = siblings.count
+    if typed {
+        child.same = (name_position(siblings.types,child.tag) ?? 0) + 1
+        index_name(mut siblings.types,child.tag.clone(),child.same)
+    }
+}
+
+priv fn sibling_position(mut root: Siblings, mut stack: Vec<Frame>, mut child: Frame, typed: bool) {
+    if stack.is_empty() { set_position(mut root,mut child,typed) }
+    else { set_position(mut stack[stack.len()-1].children,mut child,typed) }
+}
+
+priv fn select_frame(mut p: Page, opts: Options, mut stack: Vec<Frame>, mut f: Frame) {
+    sibling_position(mut p.root,mut stack,mut f,p.typed_positions)
+    for rule in p.rules {
+        if !matches_rule(rule,stack,f) { continue }
+        if rule.target is .MarkdownInclude {
+            f.scope.md_included = true
+        } else if rule.target is .MarkdownExclude {
+            f.scope.md_excluded = true
+        } else if rule.target is .Context {
+            p.found = true
+            f.scope.collecting = true
+        } else {
+            let cap = std.num.min(opts.select_limit,200)
+            // The slot belongs to the compiled rule for the entire walk.
+            // Nested matches append in source order without moving a map entry.
+            let k = rule.group
+            if opts.selector_stats {
+                let hits = p.selected[k].stats.matched+1
+                p.selected[k].stats = Coverage {matched:hits,truncated:hits>cap}
+            }
+            let count = p.selected[k].items.len()
+            if count < cap {
+                let hidden: Option<bool> = if rule.visibility == "template" { .Some(f.scope.template) }
+                    else if rule.visibility == "default" { .Some(f.scope.default_hidden) }
+                    else { marked(opts,f.scope) }
+                f.selected.push((k,count))
+                let source_index: Option<u64> = if f.attrs.source_id == 0 { .None } else { .Some(f.attrs.source_id-1) }
+                p.selected[k].items.push(Selected { source_index,tag:f.tag.clone(), attributes:f.attrs.as_map(), hidden:hidden })
+            }
+        }
+    }
+}

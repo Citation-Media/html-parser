@@ -1,0 +1,90 @@
+namespace htmlparser;
+
+// Shapes checked with parse5 8.1.1 parseFragment, omitting implicit tbody in
+// the scanner's default mode. Numbers are exclusive ends in the preorder AST.
+priv fn formatting_shape(html: str, expected: str) -> Ast fails { std.NotFound } {
+    let ast = parse_ast(html,"https://example.org/",true) ?? fail std.NotFound {}
+    let shape = ""
+    for item in ast.nodes {
+        if item.kind == "text" { shape.push(item.value ?? fail std.NotFound {}) }
+        else {
+            shape.push(item.tag)
+            std.text.push_u64(mut shape,item.end ?? fail std.NotFound {})
+        }
+        shape.push(" ")
+    }
+    assert(shape.trim() == expected)
+    let opts = Options {repair_html:true,url:ast.url.clone(),text:true,markdown:true,links:true}
+    let projected = execute(html,opts)
+    assert(extract_ast(ast,opts) == projected)
+    let full = opts.clone()
+    full.ast = true
+    let parser = stream(full.clone())
+    for i in 0..html.len() { parser.push(html[i..i+1],false) }
+    parser.push("",true)
+    let output = ""
+    while parser.next() is .Some(chunk) { output.push(chunk) }
+    assert(output == execute(html,full))
+    ast
+}
+
+test "formatting reopens at text or the next inline start after a paragraph" {
+    let _ = formatting_shape("<p><b>A</p>B","p3 b3 A b5 B")?
+    let _ = formatting_shape("<p><b>A</p><span>B</span></b>","p3 b3 A b6 span6 B")?
+    let _ = formatting_shape("<p><b>A</p><p>B</p>C","p3 b3 A p6 b6 B b8 C")?
+}
+
+test "formatting carries attributes through implicit block closure without moving text" {
+    let ast = formatting_shape("<p><strong class=x>one<div>two</div>three</strong>!","p3 strong3 one div6 strong6 two strong8 three !")?
+    for i in [1u64,4u64,6u64] {
+        assert(ast.nodes[i].attributes[0].key == "class")
+        assert(ast.nodes[i].attributes[0].value == "x")
+    }
+}
+
+test "formatting handles crossing end tags and cancellation before reconstruction" {
+    let _ = formatting_shape("<b><i>x</b>y</i>z","b3 i3 x i5 y z")?
+    let _ = formatting_shape("<p><b><i>A</p></b>B</i>","p4 b4 i4 A i6 B")?
+    let _ = formatting_shape("<p><b>A</p></b>B","p3 b3 A B")?
+    let _ = formatting_shape("<p><i>A</p><p><b>B</p>C","p3 i3 A p7 i7 b7 B i10 b10 C")?
+}
+
+test "formatting isolates cell and template content and leaves script text alone" {
+    let _ = formatting_shape("<table><tr><td><b>A<td>B</table>C","table7 tr7 td5 b5 A td7 B C")?
+    let _ = formatting_shape("<p><b>A</p><table><tr><td>Cell</table>B","p3 b3 A table7 tr7 td7 Cell b9 B")?
+    let _ = formatting_shape("<p><b>A</p><template><i>Q</template>B","p3 b3 A template6 i6 Q b8 B")?
+    let _ = formatting_shape("<p><b>A</p><script>1<2</script>B</b>","p3 b3 A script5 1<2 b7 B")?
+}
+
+test "formatting retains at most three equivalent entries when reconstructed" {
+    let _ = formatting_shape("<p><b><b><b><b>A</p>B","p6 b6 b6 b6 b6 A b10 b10 b10 B")?
+}
+
+test "formatting replaces an earlier anchor when the next anchor starts" {
+    let ast = formatting_shape("<p><a href='/one'>A</p><a href='/two'>B</a>","p3 a3 A a5 B")?
+    assert(ast.nodes[3].attributes[0].value == "/two")
+}
+
+test "formatting distinguishes deep distinct entries and compares unordered attributes" {
+    let source = "<p>"
+    for i in 0..1024 { source.push("<b id='$i'>") }
+    source.push("A</p>B")
+    let ast = parse_ast(source,"https://example.org/",true) ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 2051)
+    assert(ast.nodes[1026].attributes[0].value == "0")
+    assert(ast.nodes[2049].attributes[0].value == "1023")
+    let _ = formatting_shape("<p><b a b><b b a><b a b><b b a>A</p>B","p6 b6 b6 b6 b6 A b10 b10 b10 B")?
+}
+
+test "formatting keys handle many reordered attributes and retain value boundaries" {
+    let a = Attrs {}
+    let b = Attrs {}
+    for i in 0..4096 {
+        let j = 4095-i
+        a.append("attr-$i","$i:1 2")
+        b.append("attr-$j","$j:1 2")
+    }
+    assert(format_key("em",a) == format_key("em",b))
+    b.entries[0].value = "4095:1 2 "
+    assert(format_key("em",a) != format_key("em",b))
+}

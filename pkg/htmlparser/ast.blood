@@ -1,0 +1,161 @@
+namespace htmlparser;
+
+// A forest in preorder. Element children occupy [index + 1, end).
+// No parent pointers, recursion, syntactic closing tags or borrowed source.
+@derive(std.Json)
+pub struct Ast {
+    version: u64,
+    url: str,
+    nodes: Vec<Node>,
+}
+
+@derive(std.Json)
+pub struct Node {
+    @std.Json(rename:"type") kind: str,
+    @std.Json(omit_empty:true) tag: str = "",
+    @std.Json(omit_empty:true) attributes: Vec<Attribute> = [],
+    @std.Json(omit_empty:true) end: Option<u64> = .None,
+    @std.Json(omit_empty:true) value: Option<str> = .None,
+}
+
+// Keep the document typed for native callers. No intermediate JSON is needed.
+pub fn parse_ast(src: str, url: str, repair_html: bool = false, fragment: htmltokens.Space = .Html) -> Option<Ast> {
+    let opts = Options { url:url.clone(),ast:true,repair_html }
+    let base = std.url.parse(url) ?? return .None
+    if !repair_html && fragment == .Html {
+        return compact_ast(src,base.text)
+    }
+    let p = Page { fragment, original:base.text.clone(), site:site_of(base.host), base:base }
+    if !walk(src,opts,mut p) { return .None }
+    .Some(Ast { version:1,url:p.original,nodes:p.nodes })
+}
+
+// Replay uses decoded values directly. A subtree ends at exactly its stored
+// boundary, including void, implicitly closed and unfinished elements.
+priv fn replay(ast: Ast, opts: Options, mut p: Page) -> bool {
+    if ast.version != 1 || ast.nodes.len() > WORD_LIMIT/4 { return false }
+    let stack: Vec<Frame> = []
+    let n = ast.nodes.len()
+    for i in 0..n {
+        while !stack.is_empty() && stack[stack.len()-1].boundary == i {
+            close_top(mut p,opts,mut stack)
+        }
+        let node = ast.nodes[i]
+        if node.kind == "text" {
+            if node.end.is_some() || !node.tag.is_empty() || !node.attributes.is_empty() { return false }
+            let .Some(value) = node.value else { return false }
+            text_event(mut p,opts,mut stack,.Ast,value)
+            continue
+        }
+        if node.kind != "element" || node.value.is_some() || node.tag.is_empty() { return false }
+        let end = node.end ?? return false
+        let bound = if stack.is_empty() { n } else { stack[stack.len()-1].boundary }
+        if end <= i || end > bound { return false }
+        let name = normalized_name(node.tag.clone())
+        let info = classify(name)
+        if info.void_element && end != i+1 && !htmltokens.in_foreign(parent_space(stack)) { return false }
+        let attrs = Attrs { entries:Vec.with_capacity<Attribute>(node.attributes.len()) }
+        for item in node.attributes {
+            let key = normalized_name(item.key.clone())
+            if key.is_empty() || attrs.contains(key) { return false }
+            attrs.append(key,item.value.clone())
+        }
+        open_frame(mut p,opts,mut stack,name,attrs,info,end == i+1,end)
+    }
+    drain(mut p,opts,mut stack)
+    true
+}
+
+// Results use exactly the same projection rules as run(), including context
+// fallback. Neither the tree nor its attribute order is modified by projection.
+pub fn extract_ast(ast: Ast, options: Options) -> str {
+    if options.ast || options.operation == "clean" { return "null" }
+    if options.url.is_empty() {
+        let config = options.clone()
+        config.url = ast.url.clone()
+        return collect("",[],config,.Some(ast))
+    }
+    collect("",[],options,.Some(ast))
+}
+
+// The public writer and JSON.stringify of an unmodified tree use this field
+// order. Project from the borrowed UTF-8 bytes directly into the normal frame
+// stack. Other key orders, extensions and pretty JSON use the general decoder.
+// No result escapes until the complete document and every boundary are valid.
+@inline(always)
+priv fn consume(bytes: [u8], mut at: u64, literal: [u8]) -> bool {
+    if literal.len() == 1 {
+        if at >= bytes.len() || bytes[at] != literal[0] { return false }
+    } else if !std.bytes.starts_with(bytes[at..bytes.len()],literal) { return false }
+    at += literal.len()
+    true
+}
+
+priv fn read_attrs(bytes: [u8], mut at: u64, mut p: Page) -> Option<Attrs> {
+    let a = Attrs {}
+    if !consume(bytes,mut at,",\"attributes\":[") { return .Some(a) }
+    if !p.reusable_attrs.is_empty() { a.entries = p.reusable_attrs.pop() ?? return .None }
+    while true {
+        if !consume(bytes,mut at,"{\"key\":") { return .None }
+        let key = normalized_name(std.json.get_str(bytes,mut at) ?? return .None)
+        if key.is_empty() || a.contains(key) || !consume(bytes,mut at,",\"value\":") { return .None }
+        let value = std.json.get_str(bytes,mut at) ?? return .None
+        a.append(key,value)
+        if consume(bytes,mut at,"}]") { break }
+        if !consume(bytes,mut at,"},") { return .None }
+    }
+    .Some(a)
+}
+
+priv fn read_end(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
+    let n: u64 = std.Json.from_json(bytes,mut at)?
+    n
+}
+
+priv fn project_nodes(bytes: [u8], mut at: u64, opts: Options, mut p: Page) -> bool {
+    let stack: Vec<Frame> = []
+    let i: u64 = 0
+    while true {
+        while !stack.is_empty() && stack[stack.len()-1].boundary == i {
+            close_top(mut p,opts,mut stack)
+        }
+        if consume(bytes,mut at,"]}") { return stack.is_empty() && at == bytes.len() }
+        if i >= WORD_LIMIT/4 || (i > 0 && !consume(bytes,mut at,",")) { return false }
+        if consume(bytes,mut at,"{\"type\":\"text\",\"value\":") {
+            // A Markdown projection may ignore an entire JSON script.
+            // Still require a valid string, even when no field uses it.
+            if !observes_text(p,opts,stack) && at < bytes.len() && bytes[at] == 34 {
+                std.json.skip_value(bytes,mut at) catch { std.json.Bad { .. } => return false }
+            } else {
+                let value = std.json.get_str(bytes,mut at) ?? return false
+                text_event(mut p,opts,mut stack,.Ast,value)
+            }
+            if !consume(bytes,mut at,"}") { return false }
+        } else {
+            if !consume(bytes,mut at,"{\"type\":\"element\",\"tag\":") { return false }
+            let name = normalized_name(std.json.get_str(bytes,mut at) ?? return false)
+            let attrs = read_attrs(bytes,mut at,mut p) ?? return false
+            if name.is_empty() || !consume(bytes,mut at,",\"end\":") { return false }
+            let end = read_end(bytes,mut at) ?? return false
+            if !consume(bytes,mut at,"}") || end <= i || end > WORD_LIMIT/4 { return false }
+            if !stack.is_empty() && end > stack[stack.len()-1].boundary { return false }
+            let info = classify(name)
+            if info.void_element && end != i+1 && !htmltokens.in_foreign(parent_space(stack)) { return false }
+            open_frame(mut p,opts,mut stack,name,attrs,info,end == i+1,end)
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn project_json(bytes: [u8], opts: Options) -> Option<str> {
+    let at: u64 = 0
+    if opts.ast || !consume(bytes,mut at,"{\"version\":1,\"url\":") { return .None }
+    let url = std.json.get_str(bytes,mut at) ?? return .None
+    if !consume(bytes,mut at,",\"nodes\":[") { return .None }
+    let base = std.url.parse(if opts.url.is_empty() { url } else { opts.url }) ?? return .None
+    let p = Page { original:base.text.clone(), site:site_of(base.host), base:base }
+    if prepare(mut p,opts) != 0 || !project_nodes(bytes,mut at,opts,mut p) { return .None }
+    if !opts.context.is_empty() && !p.found { return .None }
+    .Some(finish(mut p,opts))
+}

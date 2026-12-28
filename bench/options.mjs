@@ -1,0 +1,18 @@
+export const options = {
+  forms: true,
+  head: true,
+  headings: true,
+  hidden: true,
+  hydration: true,
+  ids: true,
+  images: true,
+  inlineCode: true,
+  links: true,
+  meta: true,
+  positions: true,
+  resources: true,
+  structuredData: true,
+  styles: true,
+  text: true,
+  url: "https://example.com/",
+};

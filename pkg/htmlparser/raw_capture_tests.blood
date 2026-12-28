@@ -1,0 +1,40 @@
+namespace htmlparser;
+
+test "large data scripts keep their length and only a bounded identification prefix" {
+    let opts = Options {url:"https://site.test/",head:true,hydration:true,positions:true,
+        structured_data:true,inline_code:true,markdown:true,text:true}
+    let start = "<head><script id='__NEXT_DATA__' type='application/json'>"
+    let end = "</script></head><body><p>Done</p>"
+    let chunk = ""
+    for _ in 0..1024 { chunk.push("Ä☀🍎&") }
+    let s = stream(opts.clone())
+    s.push(start,false)
+    let src = start.clone()
+    for _ in 0..64 {
+        src.push(chunk)
+        s.push(chunk,false)
+        assert(s.pending.len() < 4096)
+        assert(s.views[0].stack[1].text.len() <= 3000)
+    }
+    s.push(end,true)
+    src.push(end)
+    let out = ""
+    while s.next() is .Some(part) { out.push(part) }
+    assert(out == execute(src,opts))
+    assert(out.contains("\"payloadBytes\":327680"))
+    assert(out.contains("\"size\":655360"))
+    assert(out.contains("\"markdown\":\"Done\""))
+}
+
+test "raw script retention follows the requested consumers" {
+    let opts = Options {url:"https://site.test/",head:true,hydration:true,inline_code:true,
+        structured_data:true,styles:true,positions:true}
+    let src = "<head><script type='application/ld+json; charset=UTF-8'>{\"@type\":\"Book\"}</script>"
+    src.push("<script type='module'>self.__next_f.push(\"AaaB\")</script>")
+    src.push("<script src='elsewhere.js'>ignored</script><style>p{color:blue}</style></head>")
+    let output = execute(src,opts)
+    for expected in ["Book","next-app","self.__next_f.push","p{color:blue}","\"size\":7"] {
+        assert(output.contains(expected))
+    }
+    repair_stream(src,opts,output)
+}

@@ -1,0 +1,132 @@
+namespace htmlparser;
+
+pub struct MarkdownRun {
+    brackets: bool = false, blocked: bool = false, tail: str = "",
+}
+
+@derive(Copy)
+pub struct MarkdownDrain { started: bool = false, written: u64 = 0 }
+
+// Only this result shape can start the JSON field immediately. A result
+// with earlier fields must preserve their order and any context fallback.
+priv fn can_stream_markdown(o: Options) -> bool {
+    o.markdown && (o.operation == "markdownStream" ||
+        (o.operation == "parse" && !o.ast && no_other_fields(o)))
+}
+
+// The decoder and tokenizer have already resolved HTML entities. Markdown
+// still needs one character after '<' and the end of a possible second
+// reference. Keep whitespace until the following non-space or the tag.
+priv fn markdown_boundary(s: str, content: bool) -> u64 {
+    let n = std.text.trim_end_view(s).len()
+    if !content || n != s.len() || n == 0 { return n }
+    if s.byte(n-1) == 60 { return n-1 }
+    let i = n
+    while i > 0 && n-i <= html.MAX_ENTITY_NAME_LEN {
+        let c = s.byte(i-1)
+        if c == 38 { return i-1 }
+        if !(alpha(c) || md_digit(c) || c == 35) { break }
+        i -= 1
+    }
+    n
+}
+
+priv fn markdown_run(mut p: Page, opts: Options, scope: Scope, text: str, last: bool) {
+    if !md_visible(scope,opts) { return }
+    if p.code_depth > 0 { p.literal.push(text); return }
+    // No ambiguous suffix can start here except one trailing space.
+    // Keep that byte for the next chunk without copying the entire run.
+    if !last && !opts.content_only && p.md_run.tail.is_empty() &&
+        text.len() >= 128 && unchanged_text(text,true) {
+        let start = if text.byte(0) == 32 && md_separated(p.md) { 1u64 } else { 0u64 }
+        let end = text.len()
+        if text.byte(end-1) == 32 {
+            end -= 1
+            p.md_run.tail = " "
+        }
+        p.md.push(text[start..end])
+        return
+    }
+    if std.bytes.find_byte2(text,0,text.len(),91,93) < text.len() {
+        p.md_run.brackets = true
+        p.md_run.blocked = false
+    }
+    p.md_run.tail.push(text)
+    if p.md_run.blocked && !last { return }
+    let raw = std.mem.replace(mut p.md_run.tail,"")
+    let at = if last { raw.len() } else { markdown_boundary(raw,opts.content_only) }
+    // A later bracket changes the escaping of earlier backslashes in
+    // this text node. Retain the ambiguous suffix once, without rescans.
+    if !last && !p.md_run.brackets {
+        let slash = if opts.content_only && p.md_content_state.cell_depth > 0 {
+            std.bytes.find_byte2(raw,0,at,92,124)
+        } else { std.bytes.find_byte(raw,0,at,92) }
+        if slash < at { at = slash; p.md_run.blocked = true }
+    }
+    // Keep leading whitespace with the next visible character. An inline
+    // mark opens before this space, even if a reference spans two pushes.
+    if !last && at < raw.len() { at = std.text.trim_end_view(raw[0..at]).len() }
+    if at > 0 { md_text(mut p,opts,scope,raw[0..at]) }
+    if at < raw.len() {
+        let rest = raw[at..raw.len()]
+        p.md_run.tail = if skip_space(rest,0) == rest.len() { " " } else { rest.clone() }
+    }
+}
+
+priv fn text_scope(stack: Vec<Frame>) -> Scope {
+    if stack.is_empty() { Scope {} } else { stack[stack.len()-1].scope }
+}
+
+priv fn finish_text_run(mut p: Page, opts: Options, scope: Scope) {
+    if opts.markdown {
+        if !p.md_run.tail.is_empty() { markdown_run(mut p,opts,scope,"",true) }
+        p.md_run = MarkdownRun {}
+    }
+    p.run = TextRun {}
+}
+
+// Retain the renderer's whitespace lookbehind and a one-byte placeholder
+// for a non-empty prefix. An open content-only link owns that prefix while
+// its label is buffered. The link text itself must wait for the end tag.
+priv fn drain_markdown(mut v: Projection, mut state: MarkdownDrain, final: bool) -> str {
+    let link = !v.page.md_content_state.links.is_empty()
+    let raw = if link { std.mem.replace(mut v.page.md_content_state.links[0],"") }
+        else { std.mem.replace(mut v.page.md,"") }
+    let start = if state.started { 1u64 } else { 0u64 }
+    let end = std.text.trim_end_view(raw).len()
+    if !final && v.options.content_only {
+        while end >= 2 && raw.byte(end-2) == 194 && raw.byte(end-1) == 173 {
+            end = std.text.trim_end_view(raw[0..end-2]).len()
+        }
+    }
+    let ready = if end <= start { "" }
+        else if state.started { raw[start..end].clone() }
+        else { std.text.trim_start(raw[0..end]) }
+    if !ready.is_empty() { state.started = true }
+    if !final {
+        let tail = if state.started { "x" } else { "" }
+        if state.started { tail.push(raw[end..raw.len()]) }
+        else if raw.contains("­") { tail = raw.clone() }
+        else if raw.ends_with("\n\n") { tail = "\n\n" }
+        else if raw.ends_with("\n") { tail = "\n" }
+        else if !raw.is_empty() { tail = " " }
+        if link { v.page.md_content_state.links[0] = tail } else { v.page.md = tail }
+    }
+    if !v.options.content_only || ready.is_empty() { return ready }
+    let result = md_content_result(ready,v.options,false)
+    let cap = v.options.markdown_max_length
+    if cap == 0 { return result }
+    if state.written >= cap { return "" }
+    let remain = cap-state.written
+    let size = length(result)
+    if size > remain { state.written = cap; return limit(result,remain) }
+    state.written += size
+    result
+}
+
+pub fn Stream.take_markdown(mut s: Stream) -> str {
+    if !s.early_markdown || s.finished || s.status != 0 { return "" }
+    let value = drain_markdown(mut s.views[0],mut s.md_drain,s.final)
+    if s.final { s.finished = true }
+    value
+}

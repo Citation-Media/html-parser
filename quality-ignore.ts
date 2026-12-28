@@ -1,1 +1,7 @@
-export const qualityIgnorePatterns = ["**/dist/**", "**/coverage/**"];
+export const qualityIgnorePatterns = [
+  "**/dist/**",
+  "**/coverage/**",
+  "release/**",
+  ".build-*/**",
+  "licenses/**",
+];

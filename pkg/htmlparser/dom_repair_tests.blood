@@ -1,0 +1,146 @@
+namespace htmlparser;
+
+// Fragment shapes verified with parse5 8.1.1. For the default compact forest
+// omit generated tbody wrappers. With implicit_tbody compare the full shape.
+priv fn repair_stream(html: str, opts: Options, expected: str) {
+    let parser = stream(opts.clone())
+    // All fixtures are ASCII. Split even CRLF, tags and character references.
+    for i in 0..html.len() { parser.push(html[i..i+1],false) }
+    parser.push("",true)
+    let result = ""
+    while parser.next() is .Some(chunk) { result.push(chunk) }
+    assert(result == expected)
+}
+
+priv fn repair_tree(html: str, body: bool) -> Ast fails { std.json.Bad } {
+    let tree = Options {repair_html:true,url:"https://site.test/",operation:"astJson",ast:true,implicit_tbody:body}
+    let raw = execute(html,tree)
+    repair_stream(html,tree,raw)
+    let ast = std.json.decode<Ast>(raw)?
+    for opts in [
+        Options {repair_html:true,url:tree.url.clone(),text:true,implicit_tbody:body},
+        Options {repair_html:true,url:tree.url.clone(),text:true,forms:true,links:true,markdown:true,implicit_tbody:body},
+    ] {
+        let expected = extract_ast(ast,opts)
+        assert(expected != "null")
+        assert(execute(html,opts) == expected)
+        repair_stream(html,opts,expected)
+    }
+    ast
+}
+
+priv fn repair_table(source: str, fixed: str) fails { std.json.Bad } {
+    let compact = fixed.replace("<tbody>","").replace("</tbody>","")
+    for body in [false,true] {
+        let ast = repair_tree(source,body)?
+        let expected = if body { fixed } else { compact }
+        let opts = Options {repair_html:true,url:ast.url.clone(),operation:"astJson",ast:true}
+        assert(std.json.encode(ast) == execute(expected,opts))
+    }
+}
+
+test "DOM repair ignores a second form start and allows another form after closure" {
+    let ast = repair_tree("<form id=a><input name=x><form id=b><input name=y></form><input name=z></form><form id=c></form>",false)?
+    assert(ast.nodes.len() == 5)
+    assert(ast.nodes[0].tag == "form" && ast.nodes[0].end == .Some(3))
+    assert(ast.nodes[0].attributes[0].value == "a")
+    assert(ast.nodes[1].tag == "input" && ast.nodes[1].attributes[0].value == "x")
+    assert(ast.nodes[2].tag == "input" && ast.nodes[2].attributes[0].value == "y")
+    assert(ast.nodes[3].tag == "input" && ast.nodes[3].attributes[0].value == "z")
+    assert(ast.nodes[4].tag == "form" && ast.nodes[4].attributes[0].value == "c")
+}
+
+test "DOM repair preserves a form inside a template with an active outer form" {
+    let ast = repair_tree("<form><template><form id=inside>N</form></template>Y</form>",false)?
+    assert(ast.nodes.len() == 5)
+    assert(ast.nodes[0].end == .Some(5) && ast.nodes[1].end == .Some(4))
+    assert(ast.nodes[2].tag == "form" && ast.nodes[2].end == .Some(4))
+    assert(ast.nodes[4].value == .Some("Y"))
+}
+
+test "DOM repair drops one initial LF after normalizing literal line endings" {
+    for tag in ["textarea","pre","listing"] {
+        for prefix in ["\n","\r\n"] {
+            let ast = repair_tree("<${tag}>${prefix}\nX</${tag}>",false)?
+            assert(ast.nodes.len() == 2 && ast.nodes[1].value == .Some("\nX"))
+        }
+        let cr = repair_tree("<${tag}>\rX</${tag}>",false)?
+        assert(cr.nodes[1].value == .Some("X"))
+        let empty = repair_tree("<${tag}>\n</${tag}>",false)?
+        assert(empty.nodes.len() == 1 && empty.nodes[0].end == .Some(1))
+    }
+}
+
+test "DOM repair initial LF rule works on decoded references and preserves CR" {
+    for tag in ["textarea","pre","listing"] {
+        let ast = repair_tree("<${tag}>&#10;&#13;A</${tag}>",false)?
+        assert(ast.nodes[1].value == .Some("\rA"))
+        let spaced = repair_tree("<${tag}> \nA</${tag}>",false)?
+        assert(spaced.nodes[1].value == .Some(" \nA"))
+    }
+}
+
+test "DOM repair initial LF rule expires at the first intervening comment" {
+    for tag in ["pre","listing"] {
+        let ast = repair_tree("<${tag}><!--x-->\nA</${tag}>",false)?
+        assert(ast.nodes[1].value == .Some("\nA"))
+    }
+}
+
+test "DOM repair moves text from both sides of a row ahead of the table" {
+    repair_table("<table>before<tr><td>C</td></tr>after</table>",
+                 "beforeafter<table><tbody><tr><td>C</td></tr></tbody></table>")?
+}
+
+test "DOM repair moves mixed whitespace and text from a row together" {
+    repair_table("<table><tr><td>A</td> x<td>B</td></tr></table>",
+                 " x<table><tbody><tr><td>A</td><td>B</td></tr></tbody></table>")?
+}
+
+test "DOM repair keeps whitespace alone in its table scope" {
+    repair_table("<table> \n<tr><td>in</td></tr>\n</table>",
+                 "<table> \n<tbody><tr><td>in</td></tr>\n</tbody></table>")?
+}
+
+test "DOM repair moves an entire stray inline subtree with its link" {
+    repair_table("<table><span>X<a href=/news>Y</a></span><tr><td>C</td></tr></table>",
+                 "<span>X<a href=/news>Y</a></span><table><tbody><tr><td>C</td></tr></tbody></table>")?
+}
+
+test "DOM repair inserts before the nearest table and preserves the surrounding cell" {
+    repair_table("<table><tr><td>A<table>inner<tr><td>B</td></tr></table>C</td></tr></table>",
+                 "<table><tbody><tr><td>Ainner<table><tbody><tr><td>B</td></tr></tbody></table>C</td></tr></tbody></table>")?
+}
+
+test "DOM repair raw and escapable text replace literal NUL before rendering" {
+    for tag in ["textarea","script","title","style","iframe","xmp","plaintext"] {
+        let ast = repair_tree("<${tag}>A\u{0}B",false)?
+        assert(ast.nodes[1].value == .Some("A�B"))
+    }
+}
+
+test "DOM repair foreign CDATA keeps markup and references literal" {
+    for tag in ["svg","math"] {
+        let ast = repair_tree("<${tag}><g><![CDATA[<a>&amp;]]></g></${tag}><p>ok",false)?
+        assert(ast.nodes.len() == 5 && ast.nodes[2].value == .Some("<a>&amp;"))
+    }
+}
+
+test "default extraction preserves evidence of malformed HTML independently of diagnostics" {
+    let source = "<form><form></form></form><p><b>A</p>B</b><button><button></button></button><table>bad<tr><td>X</td></tr></table><pre>\nL</pre>"
+    let raw = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(raw.nodes[0].end == .Some(2) && raw.nodes[1].tag == "form")
+    assert(raw.nodes[5].value == .Some("B"))
+    assert(raw.nodes[6].end == .Some(8) && raw.nodes[7].tag == "button")
+    assert(raw.nodes[8].tag == "table" && raw.nodes[9].value == .Some("bad"))
+    assert(raw.nodes[raw.nodes.len()-1].value == .Some("\nL"))
+    let opts = Options {url:raw.url.clone(),diagnostics:true}
+    let expected = execute(source,opts)
+    for code in ["nested-form","misnested-formatting","nested-button","misplaced-table-content"] {
+        assert(expected.contains(code))
+    }
+    repair_stream(source,opts,expected)
+    opts.repair_html = true
+    assert(execute(source,opts) == expected)
+    repair_stream(source,opts,expected)
+}

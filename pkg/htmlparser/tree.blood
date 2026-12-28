@@ -1,0 +1,345 @@
+namespace htmlparser;
+
+// A source-backed, read-only preorder forest. Unchanged values reference
+// the input. Only normalized names, newlines and references need storage.
+// No per-element allocation, borrowed pointers, or recursive destruction.
+@derive(Copy)
+priv struct Span { start: u32, stop: u32 }
+@derive(Copy)
+priv struct Branch { value: Span, end: u32 = 0, first: u32 = 0, count: u32 = 0 }
+@derive(Copy)
+priv struct Pair { key: Span, value: Span }
+
+pub struct Tree {
+    priv source: str, priv nodes: Vec<Branch>, priv pairs: Vec<Pair>, priv changed: Vec<str>,
+}
+
+pub fn Tree.len(t: Tree) -> u64 { t.nodes.len() }
+pub fn Tree.end(t: Tree, i: u64) -> u64 {
+    if i >= t.len() { return t.len() }
+    let limit = t.nodes[i].end
+    if limit == 0 { i+1 } else { limit.to_u64() }
+}
+
+priv fn Tree.read(t: Tree, v: Span) -> view str {
+    if v.start == std.u32.MAX { return t.changed[v.stop.to_u64()] }
+    t.source[v.start.to_u64()..v.stop.to_u64()]
+}
+
+pub fn Tree.tag(t: Tree, i: u64) -> view str {
+    if i >= t.len() || t.nodes[i].end == 0 { return t.source[0..0] }
+    t.read(t.nodes[i].value)
+}
+
+pub fn Tree.text(t: Tree, i: u64) -> view str {
+    if i >= t.len() || t.nodes[i].end != 0 { return t.source[0..0] }
+    t.read(t.nodes[i].value)
+}
+
+pub fn Tree.attribute_count(t: Tree, i: u64) -> u64 {
+    if i >= t.len() { return 0 }
+    t.nodes[i].count.to_u64()
+}
+
+pub fn Tree.attribute_name(t: Tree, i: u64, j: u64) -> view str {
+    if j >= t.attribute_count(i) { return t.source[0..0] }
+    t.read(t.pairs[t.nodes[i].first.to_u64()+j].key)
+}
+
+pub fn Tree.attribute_value(t: Tree, i: u64, j: u64) -> view str {
+    if j >= t.attribute_count(i) { return t.source[0..0] }
+    t.read(t.pairs[t.nodes[i].first.to_u64()+j].value)
+}
+
+pub fn Tree.to_ast(t: Tree, url: str) -> Ast {
+    materialize(t.source,t.nodes.view_of(),t.pairs.view_of(),t.changed,url)
+}
+
+priv fn materialize(src: str, branches: [Branch], pairs: [Pair], changed: Vec<str>, url: str) -> Ast {
+    let nodes = Vec.with_capacity<Node>(branches.len())
+    for n in branches {
+        let value = tree_span(src,changed,n.value).to_owned()
+        if n.end == 0 { nodes.push(Node {kind:"text",value:.Some(value)}); continue }
+        let attrs = Vec.with_capacity<Attribute>(n.count.to_u64())
+        let start = n.first.to_u64()
+        for pair in pairs[start..start+n.count.to_u64()] {
+            attrs.push(Attribute {key:tree_span(src,changed,pair.key).to_owned(),value:tree_span(src,changed,pair.value).to_owned()})
+        }
+        nodes.push(Node {kind:"element",tag:value,attributes:attrs,end:.Some(n.end.to_u64())})
+    }
+    Ast {version:1,url:url.clone(),nodes}
+}
+
+@derive(Copy)
+priv struct BranchFrame {
+    index: u64, name: Span, head: bool, mode: htmltokens.Space, open: u8,
+    literal: bool, raw: bool, code: bool,
+}
+
+priv struct Forest {
+    nodes: Vec<Branch>, pairs: Vec<Pair>, changed: Vec<str> = [],
+    stack: Vec<BranchFrame> = [],
+}
+
+@inline
+priv fn tree_span(src: str, changed: Vec<str>, v: Span) -> view str from { src, changed } {
+    if v.start == std.u32.MAX { return changed[v.stop.to_u64()] }
+    src[v.start.to_u64()..v.stop.to_u64()]
+}
+
+priv fn save_span(mut changed: Vec<str>, move value: str) -> Span {
+    let stop = changed.len().to_u32()
+    changed.push(value)
+    Span {start:std.u32.MAX,stop}
+}
+
+@inline
+priv fn span_name(src: str, mut changed: Vec<str>, start: u32, stop: u32) -> Span {
+    for i in start.to_u64()..stop.to_u64() {
+        let c = src.byte(i)
+        if c == 0 || (c >= 65 && c <= 90) {
+            return save_span(mut changed,normalized_name(src[start.to_u64()..stop.to_u64()].clone()))
+        }
+    }
+    Span {start,stop}
+}
+
+priv fn push_pairs(src: str, mut pairs: Vec<Pair>, mut changed: Vec<str>, tape: [u32], at: u64, count: u64) {
+    let first = pairs.len()
+    let keys: Set<str> = Set.new()
+    for j in 0..count {
+        let pos = at+4*j
+        let key = span_name(src,mut changed,tape[pos],tape[pos+1])
+        if count > 1 {
+            let name = tree_span(src,changed,key)
+            let duplicate = false
+            if count > INDEX_AT {
+                if keys.contains(name) { continue }
+                let _ = keys.insert(name.to_owned())
+            } else {
+                for k in first..pairs.len() {
+                    if tree_span(src,changed,pairs[k].key) == name { duplicate = true; break }
+                }
+            }
+            if duplicate { continue }
+        }
+        let v = Span {start:tape[pos+2],stop:tape[pos+3]}
+        let raw: view str = src[v.start.to_u64()..v.stop.to_u64()]
+        let special = std.bytes.find_byte3(raw,0,raw.len(),0,13,38)
+        if special < raw.len() {
+            let clean = raw.to_owned()
+            if std.bytes.find_byte2(raw,special,raw.len(),0,13) < raw.len() {
+                clean = clean.replace("\u{0}","�").replace("\r\n","\n").replace("\r","\n")
+            }
+            v = save_span(mut changed,html.decode_entities_in(clean,.Attribute))
+        }
+        pairs.push(Pair {key,value:v})
+    }
+}
+
+priv fn branch_text(src: str, mut f: Forest, kind: u32, start: u32, stop: u32) {
+    let v = Span {start,stop}
+    let n = f.stack.len()
+    let raw: view str = src[start.to_u64()..stop.to_u64()]
+    if kind == htmltokens.CDATA {
+        if raw.contains("\r") { v = save_span(mut f.changed,raw.to_owned().replace("\r\n","\n").replace("\r","\n")) }
+    } else if std.bytes.find_byte3(raw,0,raw.len(),0,13,38) < raw.len() {
+        let literal = n > 0 && f.stack[n-1].literal
+        let code = n > 0 && f.stack[n-1].code
+        let decode = n == 0 || !f.stack[n-1].raw
+        if (literal && raw.contains("\u{0}")) || (!code && raw.contains("\r")) {
+            let s = raw.to_owned()
+            if literal { s = s.replace("\u{0}","�") }
+            if !code { s = s.replace("\r\n","\n").replace("\r","\n") }
+            if decode { s = html.decode_entities(s) }
+            v = save_span(mut f.changed,s)
+        } else if decode && raw.contains("&") { v = save_span(mut f.changed,html.decode_entities(raw.to_owned())) }
+    }
+    f.nodes.push(Branch {value:v})
+}
+
+priv fn branch_pop(mut f: Forest, depth: u64) {
+    let end = f.nodes.len().to_u32()
+    while f.stack.len() > depth {
+        let top = f.stack.pop() ?? return
+        f.nodes[top.index].end = end
+    }
+}
+
+priv fn branch_close(src: str, mut f: Forest, tag: str, group: bool, boundary: str) {
+    let i = f.stack.len()
+    while i > 0 {
+        i -= 1
+        let cur = tree_span(src,f.changed,f.stack[i].name)
+        if (if group { one_of(cur,tag) } else { cur == tag || (is_heading(tag) && is_heading(cur)) }) {
+            branch_pop(mut f,i)
+            return
+        }
+        if cur == "template" || (!boundary.is_empty() && one_of(cur,boundary)) { break }
+    }
+}
+
+priv fn branch_implied(src: str, mut f: Forest, tag: str, info: TagInfo) {
+    let n = f.stack.len()
+    if n == 0 { return }
+    if f.stack[n-1].head && !info.head_element && tag != "template" {
+        branch_close(src,mut f,"head",false,"")
+    }
+    if f.stack.is_empty() { return }
+    let open = f.stack[f.stack.len()-1].open
+    if open & IN_P != 0 && info.closes_p { branch_close(src,mut f,"p",false," li ul ol dl button table th td ") }
+    if info.opens & open != 0 {
+        if info.opens == IN_LI { branch_close(src,mut f,tag,false," ul ol table td th ") }
+        else if info.opens == IN_A || info.opens == IN_OPTION || info.opens == IN_TR {
+            branch_close(src,mut f,tag,false," table select ")
+        }
+    }
+    if info.opens == IN_TD || info.opens == IN_TH {
+        if open & IN_TD != 0 { branch_close(src,mut f,"td",false," tr table ") }
+        if open & IN_TH != 0 { branch_close(src,mut f,"th",false," tr table ") }
+    }
+    if info.group_end {
+        if tag == "dt" || tag == "dd" { branch_close(src,mut f," dt dd ",true," dl ") }
+        else if tag == "optgroup" {
+            if open & IN_OPTION != 0 { branch_close(src,mut f,"option",false," select ") }
+            branch_close(src,mut f,tag,false," select ")
+        } else if tag != "button" {
+            branch_close(src,mut f," thead tbody tfoot caption colgroup ",true," table ")
+            if open & IN_TR != 0 { branch_close(src,mut f,"tr",false," table ") }
+        }
+    }
+    if info.heading && !f.stack.is_empty() && is_heading(tree_span(src,f.changed,f.stack[f.stack.len()-1].name)) {
+        branch_pop(mut f,f.stack.len()-1)
+    }
+}
+
+priv fn branch_tag(src: str, mut f: Forest, value: Span, kind: u32, first: u64, name: str) {
+    let info = classify(name)
+    branch_implied(src,mut f,name,info)
+    let n = f.stack.len()
+    let mode: htmltokens.Space = if n == 0 { .Html } else { f.stack[n-1].mode }
+    if mode != .Html || name == "math" || name == "svg" {
+        let encoded = false
+        if name == "annotation-xml" {
+            for j in first..f.pairs.len() {
+                if tree_span(src,f.changed,f.pairs[j].key) == "encoding" {
+                    encoded = htmltokens.html_encoding(tree_span(src,f.changed,f.pairs[j].value))
+                }
+            }
+        }
+        mode = htmltokens.child_space(mode,name,encoded)
+    }
+    let index = f.nodes.len()
+    f.nodes.push(Branch {value,first:first.to_u32(),count:(f.pairs.len()-first).to_u32(),end:(index+1).to_u32()})
+    if (mode == .Html && info.void_element) || (mode != .Html && kind == EMPTY) { return }
+    let open: u8 = if n == 0 { 0 } else { f.stack[n-1].open }
+    open |= info.opens
+    let code = info.raw && name != "title"
+    let raw = info.text_mode && name != "title" && name != "textarea"
+    let literal = mode == .Html && info.text_mode
+    let head = name == "head" || (n > 0 && f.stack[n-1].head)
+    f.stack.push(BranchFrame {index,name:value,head,mode,open,literal,raw,code})
+}
+
+priv fn build_branches(src: str, mut f: Forest, tape: [u32]) {
+    let at: u64 = 0
+    while at < tape.len() {
+        let kind = tape[at]
+        let start = tape[at+1]
+        let stop = tape[at+2]
+        let count = tape[at+3].to_u64()
+        at += 4
+        if kind == TEXT || kind == htmltokens.CDATA { branch_text(src,mut f,kind,start,stop); continue }
+        if kind == CLOSE {
+            at += count*4
+            let n = f.stack.len()
+            let raw: view str = src[start.to_u64()..stop.to_u64()]
+            if n > 0 && tree_span(src,f.changed,f.stack[n-1].name) == raw {
+                f.nodes[f.stack[n-1].index].end = f.nodes.len().to_u32()
+                f.stack.truncate(n-1)
+            } else if n > 0 {
+                branch_close(src,mut f,normalized_name(raw.to_owned()),false,"")
+            }
+            continue
+        }
+        let value = span_name(src,mut f.changed,start,stop)
+        let first = f.pairs.len()
+        if count > 0 { push_pairs(src,mut f.pairs,mut f.changed,tape,at,count) }
+        at += count*4
+        if value.start == std.u32.MAX {
+            let name = f.changed[value.stop.to_u64()].clone()
+            branch_tag(src,mut f,value,kind,first,name)
+        } else { branch_tag(src,mut f,value,kind,first,src[start.to_u64()..stop.to_u64()]) }
+    }
+}
+
+// Sniff and decode the bytes once, just as on the extraction path.
+pub fn parse_tree(input: [u8]) -> Option<Tree> {
+    let src = decode_bytes(input,Options {url:""})
+    let f = parse_forest(src) ?? return .None
+    .Some(Tree {source:src,nodes:f.nodes,pairs:f.pairs,changed:f.changed})
+}
+
+priv fn compact_ast(src: str, url: str) -> Option<Ast> {
+    let f = parse_forest(src) ?? return .None
+    .Some(materialize(src,f.nodes.view_of(),f.pairs.view_of(),f.changed,url))
+}
+
+priv fn parse_forest(src: str) -> Option<Forest> {
+    let count = std.num.min(1000000,src.len()/20+8)
+    let f = Forest {nodes:Vec.with_capacity<Branch>(count),pairs:Vec.with_capacity<Pair>(count/2)}
+    let c = htmltokens.Cursor {opaque_datalist:true}
+    let tape = Vec.with_capacity<u32>(std.num.min(src.len()/2+64,8192))
+    let budget = WORD_LIMIT
+    while c.at < src.len() {
+        tape.clear()
+        if !c.batch(src,mut tape,false,budget,8192) { return .None }
+        budget -= tape.len()
+        build_branches(src,mut f,tape.view_of())
+    }
+    branch_pop(mut f,0)
+    .Some(f)
+}
+
+// A caller requesting only the serialized AST does not need a second,
+// fully owned copy of each text and attribute. Keep the public JSON shape
+// byte-for-byte identical to the generic projection and streaming paths.
+priv fn compact_json(src: str, url: str, wrapped: bool = false) -> str {
+    let base = std.url.parse(url) ?? return "null"
+    let f = parse_forest(src) ?? return "null"
+    let out = std.bytes.Bytes.with_capacity(std.num.min(f.nodes.len()*48+src.len()+64,4194304))
+    if wrapped { out.push_str("{\"ast\":") }
+    out.push_str("{\"version\":1,\"url\":")
+    std.json.push_str(mut out,base.text)
+    out.push_str(",\"nodes\":[")
+    for i in 0..f.nodes.len() {
+        let n = f.nodes[i]
+        if i > 0 { out.push_byte(',') }
+        if n.end == 0 {
+            out.push_str("{\"type\":\"text\",\"value\":")
+            std.json.push_str(mut out,tree_span(src,f.changed,n.value))
+        } else {
+            out.push_str("{\"type\":\"element\",\"tag\":")
+            std.json.push_str(mut out,tree_span(src,f.changed,n.value))
+            if n.count > 0 {
+                out.push_str(",\"attributes\":[")
+                for j in 0..n.count.to_u64() {
+                    let a = f.pairs[n.first.to_u64()+j]
+                    if j > 0 { out.push_byte(',') }
+                    out.push_str("{\"key\":")
+                    std.json.push_str(mut out,tree_span(src,f.changed,a.key))
+                    out.push_str(",\"value\":")
+                    std.json.push_str(mut out,tree_span(src,f.changed,a.value))
+                    out.push_byte('}')
+                }
+                out.push_byte(']')
+            }
+            out.push_str(",\"end\":")
+            out.push_u64(n.end.to_u64())
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    if wrapped { out.push_byte('}') }
+    out.into_str_lossy()
+}

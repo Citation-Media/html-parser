@@ -1,24 +1,24 @@
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { defineConfig } from "vitest/config";
 
-// The parser runs in any JavaScript runtime, so its tests run in the Workers runtime and in Node.
-// `cleanHtml` builds on HTMLRewriter, which only the Workers runtime has.
+const include = ["test/**/*.test.{ts,mjs}"];
+
 export default defineConfig({
   test: {
     projects: [
       {
         plugins: [
-          cloudflareTest({ miniflare: { compatibilityDate: "2026-08-22" } }),
+          cloudflareTest({
+            miniflare: {
+              compatibilityDate: "2026-08-15",
+              modulesRules: [{ include: ["**/*.wasm"], type: "CompiledWasm" }],
+            },
+          }),
         ],
-        test: { include: ["test/**/*.test.ts"], name: "workers" },
+        test: { include, name: "workers" },
       },
       {
-        test: {
-          environment: "node",
-          exclude: ["test/clean.test.ts"],
-          include: ["test/**/*.test.ts"],
-          name: "node",
-        },
+        test: { environment: "node", include, name: "node" },
       },
     ],
   },

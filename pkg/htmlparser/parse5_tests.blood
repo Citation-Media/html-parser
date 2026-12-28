@@ -1,0 +1,140 @@
+namespace htmlparser;
+
+// Original projection cases informed by parse5's open-element-stack tests and
+// html5lib's blocks, inbody01, tables01, search-element and scriptdata01 suites.
+// https://github.com/inikulin/parse5/tree/516ba5f62dd8de32f3909f1a35beef99e0477e0c/packages/parse5/lib/parser
+// https://github.com/html5lib/html5lib-tests/tree/a9f44960a9fedf265093d22b2aa3c7ca123727b9/tree-construction
+// Compare exclusive subtree ends (0 for text) in our source-order forest.
+// Browser-generated document wrappers and implicit tbody are outside this mode.
+priv fn parse5_shape(html: str, ends: Vec<u64>, visible: str) -> Ast fails { std.NotFound } {
+    let ast = parse_ast(html,"https://example.org/",true) ?? fail std.NotFound {}
+    assert(ast.nodes.len() == ends.len())
+    for i in 0..ends.len() {
+        assert((ast.nodes[i].end ?? 0) == ends[i])
+    }
+    let opts = Options {repair_html:true, url:ast.url.clone(),text:true,headings:true,links:true,markdown:true }
+    let expected = execute(html,opts)
+    assert(expected.contains("\"content\":${std.json.encode(visible)}"))
+    assert(extract_ast(ast,opts) == expected)
+    // All fixtures are ASCII. Split even the closing delimiters and raw text.
+    let parser = stream(opts)
+    for i in 0..html.len() { parser.push(html[i..i+1],false) }
+    parser.push("",true)
+    let result = ""
+    while parser.next() is .Some(chunk) { result.push(chunk) }
+    assert(result == expected)
+    ast
+}
+
+test "parse5 definition terms and values end before their siblings" {
+    let ast = parse5_shape("<dl><dt>Label<dd>Value<dt>Other<dd>Last</dl>",[9,3,0,5,0,7,0,9,0],"Label Value Other Last")?
+    assert(ast.nodes[3].tag == "dd" && ast.nodes[5].tag == "dt")
+}
+
+test "parse5 nested list items only close siblings in their own list" {
+    let ast = parse5_shape("<ul><li>one<ul><li>inner<li>inner2</ul><li>two</ul>",[10,8,0,8,6,0,8,0,10,0],"one inner inner2 two")?
+    assert(ast.nodes[8].tag == "li")
+}
+
+test "parse5 block starts end paragraphs before search and legacy lists" {
+    for tag in ["search","dir","menu"] {
+        let ast = parse5_shape("<p>Intro<${tag}>Box</${tag}>",[2,0,4,0],"Intro Box")?
+        assert(ast.nodes[2].tag == tag)
+    }
+}
+
+test "parse5 table section starts close unfinished cells rows and sections" {
+    let html = "<table><thead><tr><th>Title<tbody><tr><td>Cell<tfoot><tr><td>End</table>"
+    let ast = parse5_shape(html,[13,5,5,5,0,9,9,9,0,13,13,13,0],"Title Cell End")?
+    assert(ast.nodes[5].tag == "tbody" && ast.nodes[9].tag == "tfoot")
+}
+
+test "parse5 inner table cannot close the outer cell" {
+    let ast = parse5_shape("<table><tr><td>A<table><tr><td>B</table><td>C</table>",[10,10,8,0,8,8,8,0,10,0],"A B C")?
+    assert(ast.nodes[4].tag == "table" && ast.nodes[8].tag == "td")
+}
+
+test "parse5 a new option group closes the option and its group" {
+    let ast = parse5_shape("<select><optgroup label=A><option>A<optgroup label=B><option>B</select>",[7,4,4,0,7,7,0],"A B")?
+    assert(ast.nodes[4].tag == "optgroup")
+}
+
+test "parse5 second button implicitly closes the first" {
+    let ast = parse5_shape("<form><button>first<button>second</form>",[5,3,0,5,0],"first second")?
+    assert(ast.nodes[3].tag == "button")
+}
+
+test "parse5 heading with a mismatched end tag excludes following text" {
+    let ast = parse5_shape("<h2>Title</h3>Tail",[2,0,0],"Title Tail")?
+    let headings = extract_ast(ast,Options {repair_html:true,url:"",headings:true})
+    assert(headings.contains(r#""headings":[{"level":2,"text":"Title"}]"#))
+}
+
+test "parse5 br end tag recovers a line break" {
+    let ast = parse5_shape("<div>A</br>B</div>",[4,0,3,0],"A B")?
+    assert(ast.nodes[2].tag == "br")
+}
+
+test "parse5 adjacent anchors have independent link text" {
+    let ast = parse5_shape("<a href=first>One<a href=second>Two</a>",[2,0,4,0],"OneTwo")?
+    let links = extract_ast(ast,Options {repair_html:true,url:"",links:true})
+    assert(links.contains("https://example.org/first") && links.contains("https://example.org/second"))
+}
+
+test "parse5 textarea decodes references but leaves apparent markup as text" {
+    let ast = parse5_shape("<textarea><a href=bad>False</a>&amp;</textarea><a href=ok>Yes</a>",[2,0,4,0],"<a href=bad>False</a>& Yes")?
+    assert(ast.nodes[1].value == .Some("<a href=bad>False</a>&"))
+    let links = extract_ast(ast,Options {repair_html:true,url:"",links:true})
+    assert(!links.contains("/bad") && links.contains("/ok"))
+}
+
+test "parse5 raw style end tag requires a delimiter" {
+    let ast = parse5_shape("<style>.x{content:'</stylex><a href=bad>'}</style><p>ok</p>",[2,0,4,0],"ok")?
+    assert(ast.nodes[1].value == .Some(".x{content:'</stylex><a href=bad>'}"))
+    assert(extract_ast(ast,Options {repair_html:true,url:"",links:true}).contains(r#""links":[]"#))
+}
+
+test "parse5 script data keeps character references and accepts mixed case end tags" {
+    let ast = parse5_shape("<script>const text = '&amp;';</ScRiPt ><p>ok</p>",[2,0,4,0],"ok")?
+    assert(ast.nodes[1].value == .Some("const text = '&amp;';"))
+}
+
+test "parse5 double escaped script never contributes links or visible text" {
+    let html = "<script><!--<script></script><a href='/false'>bad</a>--></script><p>Yes</p>"
+    let ast = parse5_shape(html,[2,0,4,0],"Yes")?
+    assert(ast.nodes[1].value == .Some("<!--<script></script><a href='/false'>bad</a>-->"))
+    assert(extract_ast(ast,Options {repair_html:true,url:"",links:true}).contains(r#""links":[]"#))
+}
+
+test "parse5 nested definitions cannot terminate an outer description" {
+    let ast = parse5_shape("<dl><dt>A<dd>B<dl><dt>C<dd>D</dl><dt>E</dl>",[12,3,0,10,0,10,8,0,10,0,12,0],"A B C D E")?
+    assert(ast.nodes[5].tag == "dl" && ast.nodes[10].tag == "dt")
+}
+
+test "parse5 footer closes an unfinished row without an explicit tbody" {
+    let ast = parse5_shape("<table><tr><td>A<tfoot><tr><td>B</table>",[8,4,4,0,8,8,8,0],"A B")?
+    assert(ast.nodes[4].tag == "tfoot")
+}
+
+test "parse5 template contents stay in the tree but out of visible text" {
+    let ast = parse5_shape("<template><p>draft</template><h1>Published</h1>",[3,3,0,5,0],"Published")?
+    assert(ast.nodes[2].value == .Some("draft"))
+}
+
+test "parse5 heading starts close adjacent headings" {
+    let ast = parse5_shape("<h1>First<h2>Second</h2>Third",[2,0,4,0,0],"First Second Third")?
+    assert(ast.nodes[2].tag == "h2")
+}
+
+test "parse5 script escape names require a delimiter and comment end resets them" {
+    for data in ["<!--<scriptx>","<!--<script>-->"] {
+        let ast = parse5_shape("<script>${data}</script><p>A</p>",[2,0,4,0],"A")?
+        assert(ast.nodes[1].value == .Some(data.clone()))
+    }
+}
+
+test "parse5 script escape transitions are ASCII case insensitive" {
+    let data = "<!--<ScRiPt >x</sCrIpT><a href=x>Y</a>-->"
+    let ast = parse5_shape("<script>${data}</script><h2>Z</h2>",[2,0,4,0],"Z")?
+    assert(ast.nodes[1].value == .Some(data))
+}

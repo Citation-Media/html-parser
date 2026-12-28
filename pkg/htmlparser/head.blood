@@ -1,0 +1,270 @@
+namespace htmlparser;
+
+// Adapted from unhead (MIT, see ../../licenses/Unhead.txt).
+// Capo priorities and the page-level diagnostics used by the head API.
+@derive(std.Json)
+pub struct HeadTag {
+    tag: str, attributes: Map<str,str>, weight: i64,
+    @std.Json(omit_empty:true) text: Option<str> = .None,
+    @std.Json(omit_empty:true) size: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct Issue {
+    rule: str, message: str, severity: str,
+    @std.Json(omit_empty:true) element: Option<u64>,
+}
+
+priv fn priority(f: Frame) -> i64 {
+    let a = f.attrs
+    if f.tag == "base" { return -10 }
+    if f.tag == "title" { return 10 }
+    if f.tag == "style" { return 60 }
+    if f.tag == "meta" {
+        if attr(a,"http-equiv") == "content-security-policy" { return -30 }
+        if !attr(a,"charset").is_empty() { return -20 }
+        if attr(a,"name") == "viewport" { return -15 }
+    }
+    if f.tag == "link" {
+        let rel = attr(a,"rel")
+        if rel == "preconnect" { return 20 }
+        if rel == "stylesheet" { return 60 }
+        if one_of(rel," preload modulepreload ") { return 70 }
+        if one_of(rel," prefetch dns-prefetch prerender ") { return 90 }
+    }
+    if f.tag == "script" {
+        let mime = attr(a,"type")
+        if mime == "importmap" { return 25 }
+        if mime == "speculationrules" { return 90 }
+        if a.contains("async") { return 30 }
+        if !mime.ends_with("json") && (f.raw.bytes > 0 || (!attr(a,"src").is_empty() && !a.contains("defer") && mime != "module")) { return 50 }
+        if mime == "module" || (a.contains("defer") && !attr(a,"src").is_empty()) { return 80 }
+    }
+    100
+}
+
+priv fn head_tag(f: Frame) -> HeadTag {
+    let item = HeadTag { tag:f.tag.clone(), attributes:f.attrs.as_map(), weight:priority(f) }
+    if f.tag == "title" { item.text = .Some(clean(f.text)) }
+    else if f.raw.bytes > 0 { item.size = .Some(f.raw.bytes) }
+    item
+}
+
+priv fn issue(mut list: Vec<Issue>, opts: Options, i: Option<u64>, key: str, message: str, level: str) {
+    let severity = level.clone()
+    if opts.rules.get_view(key) is .Some(v) {
+        if v.at_view(0) is .Some(first) { severity = first.as_str() ?? level.clone() }
+        else { severity = v.as_str() ?? level.clone() }
+    }
+    if severity != "off" { list.push(Issue { rule:key.clone(), element:i, message:message.clone(), severity:severity }) }
+}
+
+priv fn maximum(opts: Options, key: str, field_name: str, fallback: u64) -> u64 {
+    if opts.rules.get_view(key) is .Some(v) && v.at_view(1) is .Some(config) && config.get_view(field_name) is .Some(max) {
+        return max.as_u64() ?? fallback
+    }
+    fallback
+}
+
+priv fn absolute_url(url: str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+// All of unhead's candidates are ASCII and at most 37 bytes. Compare only
+// plausible lengths and stop when no prefix can beat the current suggestion.
+priv fn meta_distance(value: str, word: str, limit: u64) -> u64 {
+    let row: [u64;40] = [0;40]
+    for j in 0..=word.len() { row[j] = j }
+    for i in 0..value.len() {
+        let diag = i
+        row[0] = i+1
+        let best = i+1
+        for j in 0..word.len() {
+            let prev = row[j+1]
+            row[j+1] = if value.byte(i) == word.byte(j) { diag } else { 1+std.num.min(diag,std.num.min(prev,row[j])) }
+            best = std.num.min(best,row[j+1])
+            diag = prev
+        }
+        if best >= limit { return limit }
+    }
+    row[word.len()]
+}
+
+priv fn meta_suggestion(key: str, known: str) -> Option<str> {
+    if key.is_empty() || key.len() > 120 || one_of(key,known) { return .None }
+    // Count foreign characters as unmatched UTF-16 code units, like unhead.
+    let value = ""
+    for c in key.chars() {
+        if c < 128 { value.push(std.text.from_scalar(c)) }
+        else { value.push(if c > 65535 { "??" } else { "?" }) }
+    }
+    let limit: u64 = if value.len() <= 8 { 3 } else { 4 }
+    let best: Option<str> = .None
+    let start: u64 = 1
+    while start < known.len() {
+        let end = word_end(known,start)
+        let n = end-start
+        if n < 40 && n+limit > value.len() && value.len()+limit > n {
+            let distance = meta_distance(value,known[start..end],limit)
+            if distance < limit {
+                best = .Some(known[start..end].clone())
+                if distance == 1 { return best }
+                limit = distance
+            }
+        }
+        start = end+1
+    }
+    best
+}
+
+priv fn meta_typos(mut list: Vec<Issue>, opts: Options, i: u64, property: str, name: str) {
+    if property.starts_with("og:") || property.starts_with("article:") || property.starts_with("book:") || property.starts_with("profile:") || property.starts_with("fb:") {
+        if meta_suggestion(property," article:author article:expiration_time article:modified_time article:published_time article:section article:tag book:author book:isbn book:release_date book:tag fb:app_id og:audio og:audio:secure_url og:audio:type og:audio:url og:description og:determiner og:image og:image:alt og:image:height og:image:secure_url og:image:type og:image:url og:image:width og:locale og:locale:alternate og:site_name og:title og:type og:url og:video og:video:alt og:video:duration og:video:height og:video:secure_url og:video:type og:video:url og:video:width payment:amount payment:currency payment:description payment:expires_at payment:id payment:status payment:success_url profile:first_name profile:gender profile:last_name profile:username ") is .Some(word) {
+            issue(mut list,opts,.Some(i),"possible-typo","Unknown meta property \"$property\". Did you mean \"$word\"?","warn")
+        }
+    }
+    if name.is_empty() { return }
+    let key = lower(name)
+    if !key.contains(":") || key.starts_with("twitter:") || key.starts_with("fediverse:") {
+        if meta_suggestion(key," apple-itunes-app apple-mobile-web-app-capable apple-mobile-web-app-status-bar-style apple-mobile-web-app-title application-name author color-scheme creator description fb:app_id fediverse:creator format-detection generator google-site-verification google googlebot keywords mobile-web-app-capable msapplication-config msapplication-tilecolor msapplication-tileimage publisher rating referrer robots theme-color viewport twitter:app:id:googleplay twitter:app:id:ipad twitter:app:id:iphone twitter:app:name:googleplay twitter:app:name:ipad twitter:app:name:iphone twitter:app:url:googleplay twitter:app:url:ipad twitter:app:url:iphone twitter:card twitter:creator twitter:creator:id twitter:data:1 twitter:data:2 twitter:description twitter:image twitter:image:alt twitter:label:1 twitter:label:2 twitter:player twitter:player:height twitter:player:stream twitter:player:width twitter:site twitter:site:id twitter:title ") is .Some(word) {
+            issue(mut list,opts,.Some(i),"possible-typo","Unknown meta name \"$key\". Did you mean \"$word\"?","warn")
+        }
+    }
+}
+
+// unhead merges duplicate metadata in the first entry's position. Keep the
+// last entry's original element index for consumers that need source evidence.
+priv fn diagnostic_order(tags: Vec<HeadTag>) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(tags.len())
+    let canonical: Option<u64> = .None
+    let slots: Map<str,u64> = Map.new()
+    for i in 0..tags.len() {
+        let t = tags[i]
+        if t.tag == "link" && field(t.attributes,"rel") == "canonical" {
+            if canonical is .Some(pos) { order[pos] = i; continue }
+            canonical = .Some(order.len())
+        }
+        if t.tag == "meta" {
+            let key = t.attributes.get("property") ?? lower(field(t.attributes,"name"))
+            if !key.is_empty() {
+                if slots.get_cloned(key) is .Some(pos) { order[pos] = i; continue }
+                slots.insert(key,order.len())
+            }
+        }
+        order.push(i)
+    }
+    order
+}
+
+// Viewport directives allow whitespace around '=' and either separator.
+// Compare complete values so "normal" and "10" cannot trigger a warning.
+priv fn viewport_limit(content: str, key: str, zoom: bool) -> bool {
+    let at: u64 = 0
+    while at < content.len() {
+        let start = content.find_from(key,at) ?? return false
+        at = start+key.len()
+        let eq = skip_space(content,at)
+        if eq == content.len() || content.byte(eq) != 61 { continue }
+        let first = skip_space(content,eq+1)
+        let end = first
+        while end < content.len() && !space(content.byte(end)) && content.byte(end) != 44 && content.byte(end) != 59 { end += 1 }
+        let value = content[first..end]
+        if !zoom {
+            if value == "no" || value == "0" || value == "false" { return true }
+        } else if value == "1" { return true }
+        else if value.len() > 2 && value.starts_with("1.") {
+            let i: u64 = 2
+            while i < value.len() && value.byte(i) >= 48 && value.byte(i) <= 57 { i += 1 }
+            if i == value.len() { return true }
+        }
+    }
+    false
+}
+
+priv fn issues(tags: Vec<HeadTag>, opts: Options) -> Vec<Issue> {
+    let list: Vec<Issue> = []
+    let title: Option<u64> = .None
+    for i in 0..tags.len() { if tags[i].tag == "title" { title = .Some(i) } }
+    let indexed = true
+    let keys: Map<str,u64> = Map.new()
+    let og = false
+    let preloads: u64 = 0
+    let charset: Option<u64> = .None
+    let canonical = ""
+    for i in diagnostic_order(tags) {
+        let t = tags[i]
+        let a = t.attributes
+        if title == .Some(i) && t.text == .Some("") {
+            issue(mut list,opts,title,"empty-title","Title tag is empty. If using titleTemplate, ensure it produces output.","warn")
+        }
+        if t.tag == "meta" {
+            let name = field(a,"name")
+            let property = field(a,"property")
+            let key = if property.is_empty() { lower(name) } else { property.clone() }
+            let content = field(a,"content")
+            if a.contains("charset") { charset = .Some(i) }
+            if key.starts_with("og:") { og = true }
+            if key == "robots" && lower(content).contains("noindex") { indexed = false }
+            if !key.is_empty() { keys.insert(key.clone(),i) }
+            if a.contains("content") && content.is_empty() {
+                let label = if !name.is_empty() { name.clone() } else if !property.is_empty() { property.clone() } else { "meta" }
+                issue(mut list,opts,.Some(i),"empty-meta-content","Meta tag \"$label\" has empty content.","warn")
+            }
+            meta_typos(mut list,opts,i,property,name)
+            if key.starts_with("twitter:") && !one_of(key," twitter:data1 twitter:data2 twitter:label1 twitter:label2 ") {
+                issue(mut list,opts,.Some(i),"deprecated-twitter-meta","$key is deprecated. Use Open Graph metadata instead.","warn")
+            }
+            if !content.is_empty() && !absolute_url(content) && one_of(key," og:url og:image og:image:url og:image:secure_url og:video og:video:url og:video:secure_url og:audio og:audio:url og:audio:secure_url twitter:image twitter:image:src twitter:player twitter:player:stream payment:success_url ") {
+                issue(mut list,opts,.Some(i),"non-absolute-og-url","$key should be an absolute URL, received \"$content\".","warn")
+            }
+            if name == "viewport" {
+                let directives = lower(content)
+                if viewport_limit(directives,"user-scalable",false) {
+                    issue(mut list,opts,.Some(i),"viewport-user-scalable","viewport \"user-scalable=no\" prevents zooming and harms accessibility.","info")
+                }
+                if viewport_limit(directives,"maximum-scale",true) {
+                    issue(mut list,opts,.Some(i),"viewport-user-scalable","viewport \"maximum-scale=1\" limits zooming and may harm accessibility.","info")
+                }
+            }
+        }
+        if t.tag == "script" && !field(a,"src").is_empty() && !a.contains("async") && !a.contains("defer") && field(a,"type") != "module" {
+            let src = field(a,"src")
+            issue(mut list,opts,.Some(i),"render-blocking-script","Script \"$src\" is render-blocking. Add \"async\", \"defer\", or use type=\"module\" to avoid blocking the critical rendering path.","warn")
+        }
+        if t.tag == "link" {
+            let rel = field(a,"rel")
+            if rel == "canonical" {
+                canonical = field(a,"href")
+                if !canonical.is_empty() && !absolute_url(canonical) {
+                    issue(mut list,opts,.Some(i),"non-absolute-canonical","Canonical URL should be absolute, received \"$canonical\".","warn")
+                }
+            }
+            if rel == "preload" {
+                preloads += 1
+                if field(a,"as") == "font" && !a.contains("crossorigin") {
+                    issue(mut list,opts,.Some(i),"preload-font-crossorigin","Font preload requires \"crossorigin\" — without it the font will be fetched twice.","warn")
+                }
+            }
+        }
+    }
+    if keys.get_cloned("og:url") is .Some(i) {
+        let url = field(tags[i].attributes,"content")
+        if !url.is_empty() && !canonical.is_empty() && url != canonical { issue(mut list,opts,.Some(i),"canonical-og-url-mismatch","Canonical URL \"$canonical\" differs from og:url \"$url\".","warn") }
+    }
+    if keys.get_cloned("og:image") is .Some(i) && (!keys.contains("og:image:width") || !keys.contains("og:image:height")) {
+        issue(mut list,opts,.Some(i),"og-image-missing-dimensions","og:image is set but og:image:width and/or og:image:height are missing — social platforms may not display the image.","warn")
+    }
+    for key in ["title","description"] {
+        if og && !keys.contains("og:$key") { issue(mut list,opts,.None,"og-missing-$key","Open Graph tags are present but og:$key is missing.","warn") }
+    }
+    if title == .None { issue(mut list,opts,.None,"missing-title","Page is missing a <title> tag.","warn") }
+    if !keys.contains("description") && indexed { issue(mut list,opts,.None,"missing-description","Page is missing a meta description and is indexable by search engines.","warn") }
+    let max = maximum(opts,"too-many-preloads","max",6)
+    if preloads > max { issue(mut list,opts,.None,"too-many-preloads","Found $preloads preload links — more than $max preloads compete for bandwidth and can hurt performance.","warn") }
+    let position = maximum(opts,"charset-not-early","maxPosition",3)
+    if charset is .Some(i) && i >= position {
+        let pos = i+1
+        issue(mut list,opts,charset,"charset-not-early","<meta charset> is at position $pos in <head>. It should be within the first $position tags so the browser doesn't need to re-parse.","warn")
+    }
+    list
+}

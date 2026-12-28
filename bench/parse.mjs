@@ -5,6 +5,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { options as defaults } from "./options.mjs";
+
 const [directory, dist = "dist", extra = "{}"] = process.argv.slice(2);
 if (!directory) {
   console.error(
@@ -15,25 +17,7 @@ if (!directory) {
 const { parseHtmlSync } = await import(
   pathToFileURL(path.resolve(dist, "index.js")).href
 );
-const options = {
-  forms: true,
-  head: true,
-  headings: true,
-  hidden: true,
-  hydration: true,
-  ids: true,
-  images: true,
-  inlineCode: true,
-  links: true,
-  meta: true,
-  positions: true,
-  resources: true,
-  structuredData: true,
-  styles: true,
-  text: true,
-  url: "https://example.com/",
-  ...JSON.parse(extra),
-};
+const options = { ...defaults, ...JSON.parse(extra) };
 const median = (values) =>
   values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];
 let total = 0;

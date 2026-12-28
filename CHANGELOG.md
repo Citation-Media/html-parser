@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.10.0 (2026-12-28)
+
+### Migration from 0.9
+
+- The parser, Markdown renderer and HTML cleaner now run in Blood. The npm package supplies an ESM adapter, TypeScript declarations and precompiled WebAssembly. It has no production or peer dependencies. Consumers need a Wasm runtime with SIMD and bulk memory. Node 22+ and Wrangler have dedicated loaders.
+- The previous Markdown converter and plug-in API have been removed. Replace `markdown.plugins` with `mainOnly`, `include`, `exclude` or `contentOnly`, or apply custom rules to an editable AST. Rendering details can change.
+- The built-in head checker supports a subset of Unhead's rules and configuration. It no longer loads an external validator. Review custom rule names and limits when upgrading.
+- Byte input supports UTF-8, UTF-16LE/BE and Windows-1252 including Latin-1 aliases. Other labels fall back to UTF-8. Decode other encodings upstream.
+- Buffered calls have a combined 48 MiB limit for input, configuration and output. `cleanHtml` and custom visibility callbacks buffer a page. For large inputs use the streaming APIs with declarative rules.
+
+### Features
+
+- All 0.9 runtime exports remain available. `cleanHtml` now works in both Node and Cloudflare Workers. The parser accepts `Uint8Array` views as well as strings, responses and streams.
+- Return complete JSON, a streamed JSON document, batches as arrays or NDJSON, raw token events, UTF-8 Markdown or transformed HTML.
+- Edit and project a versioned AST, annotate subtrees with named CSS rules, or use a native read-only tree. Structural recovery is opt-in. Audits can include detailed diagnostics and byte ranges from the original source.
+- Install `htmlparser`, `htmltokens` and `htmlwalk` as native Blood packages from this Git tag. Import `@citation-media/html-parser/parser.wasm` or use the standalone Wasm release asset with zero host imports.
+- The release includes the verified npm archive, `parser.wasm`, licenses and SHA-256 checksums.
+
 ## 0.9.0 (2026-11-10)
 
 ### Breaking changes

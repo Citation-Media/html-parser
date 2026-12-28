@@ -1,0 +1,156 @@
+namespace htmlparser;
+
+@derive(Copy,std.Json)
+pub struct Rgb { r: f64, g: f64, b: f64, alpha: f64 = 1.0 }
+
+priv fn from_hex(s: str) -> Option<Rgb> {
+    let n = s.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let stride: u64 = if n < 6 { 1 } else { 2 }
+    let values: [f64;4] = [255.0;4]
+    for i in 0..n {
+        if !hex_digit(s.byte(i)) { return .None }
+    }
+    for i in 0..n/stride {
+        let v = std.num.parse_u64_radix(s[i*stride..(i+1)*stride],16) ?? 0
+        values[i] = v.to_f64() * if stride == 1 { 17.0 } else { 1.0 }
+    }
+    .Some(Rgb { r:values[0],g:values[1],b:values[2],alpha:values[3]/255.0 })
+}
+
+priv fn hex(c: Rgb) -> str {
+    let digits = "0123456789abcdef"
+    let s = "#"
+    for channel in [c.r,c.g,c.b] {
+        let n = (channel.clamp(0.0,255.0)+0.5).to_u64()
+        let x = n/16
+        let y = n%16
+        s.push(digits[x..x+1])
+        s.push(digits[y..y+1])
+    }
+    s
+}
+
+priv fn hsl_channel(h: f64, l: f64, amount: f64) -> f64 {
+    let k = h - (h/12.0).floor()*12.0
+    255.0 * (l - amount*(k-3.0).min(9.0-k).clamp(-1.0,1.0))
+}
+
+priv fn gamma(x: f64) -> f64 {
+    let v = if x <= 0.0031308 { 12.92*x } else { 1.055*x.pow(1.0/2.4)-0.055 }
+    v.clamp(0.0,1.0)*255.0
+}
+
+priv fn cube(x: f64) -> f64 { x*x*x }
+
+priv fn parse_color(value: str) -> Option<Rgb> {
+    let s = lower(value.trim())
+    if s.starts_with("#") { return from_hex(s[1..s.len()].clone()) }
+    if s == "transparent" { return .Some(Rgb { r:0.0,g:0.0,b:0.0,alpha:0.0 }) }
+    if !s.ends_with(")") { return named_color(s) }
+    let name = before(s,"(")
+    if !one_of(name," rgb rgba hsl hsla oklab oklch ") { return .None }
+    let parts = std.text.split_whitespace(s[name.len()+1..s.len()-1].clone().replace(","," ").replace("/"," / "))
+    let rgb = name.starts_with("rgb")
+    let hsl = name.starts_with("hsl")
+    let values: [f64;4] = [1.0;4]
+    let i: u64 = 0
+    for part in parts {
+        if part == "/" { continue }
+        if i >= 4 { return .None }
+        let number = part.clone()
+        let scale: f64 = 1.0
+        if number == "none" { number = "0" }
+        for unit in ["turn","grad","rad","deg","%"] {
+            if !part.ends_with(unit) { continue }
+            number = part[0..part.len()-unit.len()].clone()
+            if unit == "turn" { scale = 360.0 }
+            if unit == "grad" { scale = 0.9 }
+            if unit == "rad" { scale = 57.29577951308232 }
+            if unit == "%" {
+                scale = if i == 3 || hsl || i == 0 && !rgb { 0.01 } else if rgb { 2.55 } else { 0.004 }
+            }
+            break
+        }
+        if hsl && i > 0 && i < 3 { scale = 0.01 }
+        if number.starts_with(".") { number = "0$number" }
+        if number.starts_with("-.") { number = number.replace("-.","-0.") }
+        let v = std.num.parse_f64(number) catch { std.Malformed { .. } => return .None }
+        values[i] = v*scale
+        if !values[i].is_finite() { return .None }
+        i += 1
+    }
+    if i < 3 || (s.contains("/") && i != 4) { return .None }
+    let x = values[0]
+    let y = values[1]
+    let z = values[2]
+    let alpha = values[3].clamp(0.0,1.0)
+    if rgb { return .Some(Rgb { r:x.clamp(0.0,255.0),g:y.clamp(0.0,255.0),b:z.clamp(0.0,255.0),alpha:alpha }) }
+    if hsl {
+        let amount = y*z.min(1.0-z)
+        return .Some(Rgb { r:hsl_channel(x/30.0,z,amount),g:hsl_channel(x/30.0+8.0,z,amount),b:hsl_channel(x/30.0+4.0,z,amount),alpha:alpha })
+    }
+    let h = z*0.017453292519943295
+    let a = if name == "oklch" { y*h.cos() } else { y }
+    let b = if name == "oklch" { y*h.sin() } else { z }
+    let l = cube(x+0.3963377774*a+0.2158037573*b)
+    let m = cube(x-0.1055613458*a-0.0638541728*b)
+    let t = cube(x-0.0894841775*a-1.291485548*b)
+    .Some(Rgb {
+        r:gamma(4.0767416621*l-3.3077115913*m+0.2309699292*t),
+        g:gamma(-1.2684380046*l+2.6097574011*m-0.3413193965*t),
+        b:gamma(-0.0041960863*l-0.7034186147*m+1.707614701*t), alpha:alpha
+    })
+}
+
+priv fn colors_in(s: str) -> Vec<Rgb> {
+    let out: Vec<Rgb> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let c = s.byte(i)
+        i += 1
+        if c == 35 {
+            while i < s.len() && hex_digit(s.byte(i)) { i += 1 }
+        } else if alpha(c) {
+            while i < s.len() && alpha(s.byte(i)) { i += 1 }
+            if i < s.len() && s.byte(i) == 40 && one_of(lower(s[start..i].clone())," rgb rgba hsl hsla oklab oklch ") {
+                i = (s.find_from(")",i) ?? (s.len()-1))+1
+            }
+        } else { continue }
+        if parse_color(s[start..i].clone()) is .Some(color) { out.push(color) }
+    }
+    out
+}
+
+priv fn linear_channel(c: f64) -> f64 {
+    let x = c/255.0
+    if x <= 0.04045 { x/12.92 } else { ((x+0.055)/1.055).pow(2.4) }
+}
+
+priv fn pivot(x: f64) -> f64 {
+    if x > 0.008856 { x.cbrt() } else { 7.787*x+16.0/116.0 }
+}
+
+priv fn lab(c: Rgb) -> (f64,f64,f64) {
+    let r = linear_channel(c.r)
+    let g = linear_channel(c.g)
+    let b = linear_channel(c.b)
+    let x = pivot((r*0.4124+g*0.3576+b*0.1805)/0.95047)
+    let y = pivot(r*0.2126+g*0.7152+b*0.0722)
+    let z = pivot((r*0.0193+g*0.1192+b*0.9505)/1.08883)
+    (116.0*y-16.0,500.0*(x-y),200.0*(y-z))
+}
+
+priv fn distance(c: Rgb, d: Rgb) -> f64 {
+    let (l,a,b) = lab(c)
+    let (x,y,z) = lab(d)
+    ((l-x)*(l-x)+(a-y)*(a-y)+(b-z)*(b-z)).sqrt()
+}
+
+priv fn named_color(name: str) -> Option<Rgb> {
+    let names = " aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50 cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000 darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f darkslategrey:2f4f4f darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff dimgray:696969 dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 forestgreen:228b22 fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 gray:808080 green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa lightskyblue:87cefa lightslategray:778899 lightslategrey:778899 lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 linen:faf0e6 magenta:ff00ff maroon:800000 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd powderblue:b0e0e6 purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1 saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347 turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00 yellowgreen:9acd32 "
+    let pos = names.find(" $name:") catch { std.NotFound { .. } => return .None }
+    let start = pos+name.len()+2
+    from_hex(names[start..start+6].clone())
+}

@@ -1,7 +1,5 @@
-import { filterPlugin, isolateMainPlugin } from "@mdream/js/plugins";
+import { parseHtml, parseHtmlSync } from "@citation-media/html-parser";
 import { describe, expect, test } from "vitest";
-
-import { parseHtml, parseHtmlSync } from "../src/index.ts";
 
 const url = "https://firma.de/";
 
@@ -287,15 +285,10 @@ describe("markdown", () => {
     expect(links).toHaveLength(2);
   });
 
-  test("passes mdream's options; its filters shape only the Markdown", async () => {
+  test("filters only Markdown and preserves the other fields", async () => {
     const { links, markdown, text } = await parseHtml(page, {
       links: true,
-      markdown: {
-        plugins: [
-          isolateMainPlugin(),
-          filterPlugin({ exclude: ["script", "[role='dialog']"] }),
-        ],
-      },
+      markdown: { exclude: "script, [role='dialog']", mainOnly: true },
       text: true,
       url,
     });

@@ -1,0 +1,202 @@
+namespace htmltokens;
+
+test "cursor preserves UTF-8 byte ranges and raw values without allocations" {
+    let src = "☀<a hidden x='>' X='dup' title='&amp;'>ü</a><!-- y --><br/><p"
+    let c = Cursor {}
+    let first = c.next(src) ?? fail std.NotFound {}
+    assert(first.kind == TEXT && first.end == 3)
+    let link = c.next(src) ?? fail std.NotFound {}
+    assert(src[link.start..link.end] == "a")
+    let attrs = src[link.end..link.after-1]
+    assert(attribute(attrs,"X") == .Some(">"))
+    assert(attribute(attrs,"title") == .Some("&amp;"))
+    assert(attribute(attrs,"hidden") == .Some(""))
+    assert(attribute(attrs,"href").is_none())
+    for k in [TEXT,CLOSE,DECL,EMPTY,INCOMPLETE] {
+        let t = c.next(src) ?? fail std.NotFound {}
+        assert(t.kind == k)
+    }
+    assert(c.next(src).is_none())
+}
+
+test "cursor skips markup in raw text and always makes progress" {
+    let src = "<SCRIPT>x <b></scripted><!----></sCRipt>3 < 4 <"
+    let c = Cursor {}
+    for kind in [OPEN,TEXT,CLOSE,TEXT] {
+        let pos = c.at
+        let t = c.next(src) ?? fail std.NotFound {}
+        assert(t.kind == kind && t.after > pos)
+    }
+    assert(c.at == src.len())
+}
+
+test "tape limits bound attributes and preserve raw ranges" {
+    let out: Vec<u32> = []
+    assert(!tokenize("<b a=1 b=2>",mut out,true,8))
+    assert(out.len() <= 8)
+    out.clear()
+    assert(tokenize("<b a=1>",mut out,true,8))
+    assert(out.len() == 8)
+}
+
+test "a full tape must not report a truncated document as complete" {
+    let tape: Vec<u32> = []
+    assert(!tokenize("<b><i>",mut tape,true,4))
+    let source = "<script><i>abc</script><p title='>'>Hi"
+    let c = Cursor {}
+    for kind in [OPEN,TEXT,CLOSE,OPEN,TEXT] {
+        tape.clear()
+        assert(c.batch(source,mut tape,false,100,4))
+        assert(tape[0] == kind)
+    }
+    assert(c.at == source.len())
+}
+
+test "incremental token ranges include HTML inside datalist" {
+    let source = "<datalist>A<br>B&amp;C</datalist>Ready"
+    let feed = Feed {}
+    let names: Vec<str> = []
+    let raw = ""
+    for i in 0..source.len() {
+        feed.push(source[i..i+1],i+1 == source.len())
+        while feed.next() is .Some(t) {
+            assert(feed.base+feed.begin == raw.len())
+            raw.push(feed.src[feed.begin..t.after])
+            if t.kind == OPEN { names.push(feed.src[t.start..t.end].clone()) }
+        }
+    }
+    assert(!feed.failed && raw == source)
+    assert(names.len() == 2 && names[1] == "br")
+}
+
+test "fragment state and appropriate end tag are independent" {
+    let source = "<!--<script></script></XmP><b>"
+    let c = fragment(.Script,"xmp")
+    let first = c.next(source) ?? fail std.NotFound {}
+    assert(first.kind == TEXT && source[first.start..first.end] == "<!--<script></script>")
+    let close = c.next(source) ?? fail std.NotFound {}
+    assert(close.kind == CLOSE && source[close.start..close.end] == "XmP")
+    assert(c.state == .Data && (c.next(source) ?? fail std.NotFound {}).kind == OPEN)
+    let raw = fragment(.Rawtext,"script")
+    let text = raw.next(source) ?? fail std.NotFound {}
+    assert(source[text.start..text.end] == "<!--<script>")
+    let none = fragment(.Rcdata,"")
+    let all = none.next(source) ?? fail std.NotFound {}
+    assert(all.kind == TEXT && all.end == source.len())
+}
+
+test "CDATA permits markup and literal references until the exact terminator" {
+    let src = "<math><![CDATA[1<2 &amp; <a>]]]></math><svg><![CDATA[<i>]]></svg>"
+    let tape: Vec<u32> = []
+    assert(tokenize(src,mut tape,true,100))
+    assert(tape.len() == 40)
+    for i in [0u64,20] {
+        assert(tape[i] == OPEN && tape[i+4] == DECL && tape[i+8] == CDATA && tape[i+12] == DECL && tape[i+16] == CLOSE)
+    }
+    let html = Cursor {}
+    let decl = html.next("<![CDATA[1<2]]>") ?? fail std.NotFound {}
+    assert(decl.kind == DECL && html.state == .Data)
+    let stream = Feed {}
+    let literal = ""
+    let raw = ""
+    for i in 0..src.len() {
+        stream.push(src[i..i+1],false)
+        while stream.next() is .Some(t) {
+            assert(stream.base+stream.begin == raw.len())
+            raw.push(stream.src[stream.begin..t.after])
+            if t.kind == CDATA { literal.push(stream.src[t.start..t.end]) }
+        }
+    }
+    stream.push("",true)
+    assert(stream.next().is_none() && !stream.failed)
+    assert(raw == src && literal == "1<2 &amp; <a>]<i>")
+}
+
+test "unterminated CDATA releases text incrementally and drains final brackets" {
+    let f = Feed {cursor:fragment(.Cdata,"")}
+    f.push("abc]]",false)
+    let first = f.next() ?? fail std.NotFound {}
+    assert(first.kind == CDATA && first.end == 3 && f.next().is_none())
+    f.push("",true)
+    let last = f.next() ?? fail std.NotFound {}
+    assert(last.kind == CDATA && f.src[last.start..last.end] == "]]")
+    assert(f.next().is_none() && !f.failed)
+}
+
+test "long raw comparisons across every vector lane retain genuine terminators" {
+    for shift in 0..64 {
+        let padding = ""
+        for _ in 0..shift { padding.push(" ") }
+        let dense = "a < b && x < 42; q << 2; '<span>'; </scripted>"
+        for _ in 0..6 { dense.push("a < b && x < 42; q << 2; '<span>'; ") }
+        for tag in ["script","style","textarea","title"] {
+            let raw = "${dense}${padding}"
+            if tag == "script" { raw.push("<!--<script></script>-->") }
+            let source = "<${tag}>${raw}</${tag} ><h1>ok"
+            let c = Cursor {}
+            let _ = c.next(source) ?? fail std.NotFound {}
+            let t = c.next(source) ?? fail std.NotFound {}
+            assert(t.kind == TEXT && source[t.start..t.end] == raw)
+            let end = c.next(source) ?? fail std.NotFound {}
+            assert(end.kind == CLOSE && source[end.start..end.end] == tag)
+            let h = c.next(source) ?? fail std.NotFound {}
+            assert(h.kind == OPEN && source[h.start..h.end] == "h1")
+        }
+    }
+}
+
+test "batch and cursor agree across simple runs and false delimiters" {
+    for s in [
+        "abc < 3 <p>α &amp; a < 4 > 1</p>tail<",
+        "<svg><foreignObject><p>abc</p></foreignObject><path/></svg>after",
+        "<p>A<i>B</i>C</p><p>D</p ><br>ɣ</",
+        "<p>a<!-- -->b</p></x attr='x>y'><s>more</s></>",
+        "<title>1<b>2</title><textarea>3</wrong>4</textarea><div title='>'>ok</div>",
+        "<script>if (x<y){}<!--<script>a</script>--></script><style>x<y</style>",
+        "<template>as<svg><g><![CDATA[1<2 &amp;]]></g></svg></template>tail",
+    ] {
+        let c = Cursor {}
+        let tape: Vec<u32> = []
+        assert(tokenize(s,mut tape,true,4096))
+        let at: u64 = 0
+        while c.next(s) is .Some(t) {
+            assert(at+4 <= tape.len())
+            assert(tape[at] == t.kind && tape[at+1].to_u64() == t.start && tape[at+2].to_u64() == t.end)
+            at += 4+tape[at+3].to_u64()*4
+        }
+        assert(at == tape.len())
+    }
+}
+
+test "unquoted values stop at HTML whitespace or greater-than at every lane" {
+    let run = "href=x"
+    for _ in 0..65 {
+        for stop in ["\t","\n","\u{c}","\r"," ",">"] {
+            let input = run.clone()
+            input.push(stop)
+            input.push("class=unrelated>next")
+            let a = read_attr(input,0)
+            assert(a.first == 5 && a.last == run.len() && a.after == run.len())
+        }
+        let tail = run.clone()
+        tail.push("\u{0}\u{1}\u{b}\u{1f}/=more")
+        let a = read_attr(tail,0)
+        assert(a.last == tail.len())
+        tail.push(">next after delimiter")
+        assert(read_attr(tail,0).last == a.last)
+        run.push("x")
+    }
+}
+
+test "the first real delimiter survives short and long runs in every SIMD lane" {
+    let run = ""
+    for width in 0..273 {
+        let src = run.clone()
+        src.push("<0123456789<0123456789<0123456789<0123456789<0123456789<0123456789<")
+        assert(next_less(run,0) == width)
+        assert(next_less(src,0) == width)
+        assert(next_less(src,width+1) == width+11)
+        assert(next_less(src,src.len()) == src.len())
+        run.push("x")
+    }
+}

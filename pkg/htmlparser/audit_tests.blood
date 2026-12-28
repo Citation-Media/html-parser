@@ -1,0 +1,81 @@
+namespace htmlparser;
+
+priv fn check_audit(html: str) -> str {
+    let opts = Options {url:"https://site.test/",diagnostics:true,detailed_diagnostics:true,source_locations:true,ast:true}
+    let result = execute(html,opts)
+    repair_stream(html,opts,result)
+    result
+}
+
+test "detailed source audit reports structural issues without losing the source" {
+    let page = check_audit("<html><body><main><h1>A</h1><h3>B</h3><img id='x'><img id='x' ALT='' alt='bad'></main><main></main><a href='/'><button></button></a><x-card/></img></aside><strong>")
+    for code in ["missing-lang","heading-level-skip","missing-alt","duplicate-id","duplicate-attribute","multiple-main",
+                 "nested-interactive","non-void-self-closing","void-end-tag","stray-end-tag","unclosed-tag"] {
+        assert(page.contains("\"code\":\"${code}\""))
+    }
+    assert(page.contains("\"sourceLocations\":[{"))
+}
+
+test "optional end tags inert content and foreign self-closing elements are valid" {
+    let source = "<html lang=en><head><title>ok</title><body><main><img alt=''><h2>A</h2><ul><li>a<li>b</ul><template><img><main></main></template><svg><path/></svg></main><main hidden></main><p>end"
+    let output = check_audit(source)
+    assert(output.contains("\"diagnostics\":[]"))
+    let opts = Options {url:"https://site.test/",diagnostics:true}
+    assert(execute("<img id=x id=y>",opts) == "{\"diagnostics\":[]}")
+}
+
+test "diagnostics retain original positions across CRLF and incomplete tags" {
+    let src = "<p>text\r\n<img src='a>b' SRC=x>\r<a"
+    let output = check_audit(src)
+    assert(output.contains("\"startByte\":9,\"endByte\":30"))
+    assert(output.contains("\"line\":2,\"columnByte\":1"))
+    assert(output.contains("\"line\":3,\"columnByte\":1"))
+}
+
+test "repaired bare table start tags retain their source index" {
+    let source = "<table><div id=f>Before</div><tr><td>Cell</table><form><form></form>"
+    let opts = Options {url:"https://site.test/",detailed_diagnostics:true,source_locations:true,ast:true,repair_html:true,implicit_tbody:true}
+    let output = execute(source,opts)
+    assert(output.contains("\"astIndex\":0") && output.contains("\"astIndex\":2"))
+    repair_stream(source,opts,output)
+}
+
+test "legal omitted ends never hide following siblings from the detailed audit" {
+    for s in [
+        "<p hidden>invisible<section><img></section>",
+        "<dl><dt hidden>a<dd><img></dl>",
+        "<ul><li hidden>a<li><img></ul>",
+        "<ul><li hidden><p>one<li><img></ul>",
+        "<table><tr hidden><td>A<tr><td><img></table>",
+        "<table><tbody hidden><tr><td>A<tbody><tr><td><img></table>",
+        "<head hidden><title>x</title><body><img>",
+    ] {
+        let out = check_audit(s)
+        assert(out.contains("missing-alt"))
+        assert(!out.contains("unclosed-tag") && !out.contains("misnested-tag"))
+    }
+}
+
+test "audit frames for repeated omitted ends depend only on active depth" {
+    let opts = Options {url:"https://site.test/",detailed_diagnostics:true}
+    let s = stream(opts)
+    s.push("<ul>",false)
+    for _ in 0..500 { s.push("<li>next",false) }
+    assert(s.views[0].page.source.frames.len() == 2)
+    s.push("</ul>",true)
+    assert(s.views[0].page.diagnostics.is_empty())
+}
+
+test "small projections keep the hidden input exception when reporting table content" {
+    for repair in [false,true] {
+        for md in [false,true] {
+            let opts = Options {url:"https://site.test/",diagnostics:true,markdown:md,repair_html:repair}
+            for kind in ["hidden","HiDDeN","text"] {
+                let src = "<table><input name=q TYPE=$kind><tr><td>value</td></tr></table>"
+                let result = execute(src,opts)
+                assert(result.contains("misplaced-table-content") == (kind == "text"))
+                repair_stream(src,opts,result)
+            }
+        }
+    }
+}

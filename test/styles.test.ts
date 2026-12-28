@@ -1,5 +1,3 @@
-import { describe, expect, test } from "vitest";
-
 import {
   colorDistance,
   colorsIn,
@@ -8,7 +6,8 @@ import {
   readDeclarations,
   readStyles,
   toHex,
-} from "../src/index.ts";
+} from "@citation-media/html-parser";
+import { describe, expect, test } from "vitest";
 
 const hexOf = (value: string) => {
   const color = parseColor(value);

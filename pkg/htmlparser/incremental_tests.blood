@@ -1,0 +1,25 @@
+namespace htmlparser;
+
+test "an input chunk is not an HTML text boundary for Unicode whitespace" {
+    for source in ["a &nbsp;b","e&#769;\n&nbsp;a","<p>α\r\n  b","  x   y","a   <b> b</b>","a  <!-- --> b","<p>a   &nbsp;z","A</p> &nbsp;<b>b</b>","a\r\n\t  &#160; b", "a &nbsp;🦊"] {
+        for cap in [1u64,2u64,3u64,7u64,1000u64] {
+            for repair in [false,true] {
+                let opts = Options {url:"https://site.test/",text:true,max_length:cap,repair_html:repair}
+                let expected = execute(source,opts)
+                let s = stream(opts)
+                let out = if s.text_only() { "{\"text\":{\"content\":\"" } else { "" }
+                let i: u64 = 0
+                while i < source.len() {
+                    let end = i+std.text.scalar_len(source.byte(i))
+                    s.push(source[i..end],false)
+                    if s.text_only() { out.push(s.take_text()) }
+                    i = end
+                }
+                s.push("",true)
+                if s.text_only() { out.push(s.take_text()) }
+                while s.next() is .Some(chunk) { out.push(chunk) }
+                assert(s.status == 0 && out == expected)
+            }
+        }
+    }
+}

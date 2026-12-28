@@ -1,0 +1,233 @@
+namespace htmlparser;
+
+// Fragment shapes verified against parse5. The byte stream and replay
+// exercise the same recovery rules through separate public entry points.
+test "repair drops literal nulls only in HTML data and preserves reference boundaries" {
+    let source = "<p>A\u{0}B&amp;C&#0;D&a\u{0}mp;</p>"
+    let tree = repair_tree(source,false)?
+    assert(tree.nodes.len() == 2 && tree.nodes[1].value == .Some("AB&C�D&amp;"))
+    let empty = repair_tree("<p>\u{0}</p>",false)?
+    assert(empty.nodes.len() == 1)
+    let audit = parse_ast("<p>A\u{0}B", "https://site.test/") ?? fail std.NotFound {}
+    assert(audit.nodes[1].value == .Some("A\u{0}B"))
+}
+
+test "repair nulls follow the current namespace and text mode" {
+    for tag in ["mi","mn","mo","ms","mtext"] {
+        let tree = repair_tree("<math><${tag}>A\u{0}B",false)?
+        assert(tree.nodes[2].value == .Some("AB"))
+    }
+    for source in ["<svg>A\u{0}B","<svg><![CDATA[A\u{0}B]]>","<textarea>A\u{0}B","<script>A\u{0}B"] {
+        let tree = repair_tree(source,false)?
+        assert(tree.nodes[1].value == .Some("A�B"))
+    }
+    let html = repair_tree("<svg><foreignObject>A\u{0}B",false)?
+    assert(html.nodes[2].value == .Some("AB"))
+}
+
+test "repair recognizes a real table cell across SVG and MathML integration points" {
+    for entry in ["<svg><desc>","<svg><title>","<svg><foreignObject>","<math><mo>"] {
+        let html = "<table><tr><td>${entry}<td>X"
+        let ast = repair_tree(html,true)?
+        assert(ast.nodes.len() == 8 && ast.nodes[3].end == .Some(6) && ast.nodes[6].tag == "td")
+        assert(ast.nodes[7].value == .Some("X"))
+    }
+    let ast = repair_tree("<table><tr><td><svg><desc><td></desc><circle>",true)?
+    assert(ast.nodes[3].end == .Some(6) && ast.nodes[6].end == .Some(8) && ast.nodes[7].tag == "circle")
+}
+
+test "repair foster parenting keeps colgroup leading whitespace inside" {
+    repair_table("<table><colgroup> foo</colgroup></table>","foo<table><colgroup> </colgroup></table>")?
+    repair_table("<table><col></table>","<table><colgroup><col></colgroup></table>")?
+    let ast = repair_tree("<template><col>Hello</template>World",true)?
+    assert(ast.nodes.len() == 3 && ast.nodes[2].value == .Some("World"))
+}
+
+test "repair suppresses forbidden select markup without entering plaintext" {
+    compare_tree("<select><plaintext></plaintext>X","<select>X")?
+    compare_tree("<select><option>A<div>B</div><option>C</select>","<select><option>AB</option><option>C</option></select>")?
+    compare_tree("<select><optgroup><option>A</optgroup><input value=x>","<select><optgroup><option>A</option></optgroup></select><input value=x>")?
+    compare_tree("<datalist><option>foo</datalist>bar","<datalist><option>foo</option></datalist>bar")?
+    let tree = repair_tree("<datalist><option>foo</datalist>bar",false)?
+    assert(tree.nodes[1].tag == "option" && tree.nodes[2].value == .Some("foo"))
+}
+
+test "repair moves select as a unit with script children out of a table" {
+    repair_table("<table><select><plaintext>a<caption>b","<select>a</select><table><caption>b</caption></table>")?
+    repair_table("<table><select><script></style></script>abc","<select><script></style></script>abc</select><table></table>")?
+    repair_table("<table><tr><select><script></style></script>abc","<select><script></style></script>abc</select><table><tbody><tr></tr></tbody></table>")?
+}
+
+test "repair ends an unfinished table before a second table outside a cell" {
+    let tree = repair_tree("<table>\n<tr>\n<center><center><td></td></tr><tr>\n<font>\n<table><tr></tr></table>\n</p>\n<a></font><font></a>\nEnd",true)?
+    let text = ""
+    for node in tree.nodes { if node.value is .Some(value) { text.push(value) } }
+    assert(text == "\n\n\n\n\n\n\nEnd")
+    repair_table("<table><tr><td><table><td>nested</table>outer</table>",
+                 "<table><tbody><tr><td><table><tbody><tr><td>nested</td></tr></tbody></table>outer</td></tr></tbody></table>")?
+}
+
+test "repair handles paragraph and ruby boundaries and HTML image alias" {
+    compare_tree("<p>A<hgroup>B","<p>A</p><hgroup>B")?
+    compare_tree("<p>A<listing>B","<p>A</p><listing>B")?
+    compare_tree("<p><image src=x>","<p><img src=x>")?
+    compare_tree("<ruby>a<rb>b<rt>c<rp>d</ruby>","<ruby>a<rb>b</rb><rt>c</rt><rp>d</rp></ruby>")?
+    compare_tree("<p>before<hr></p>","<p>before</p><hr><p></p>")?
+}
+
+test "document wrappers are retained unless a div fragment is requested" {
+    let source = "<html><head><title>Title</title></head><body><frameset><frame></frameset><td>Text</td><p>End</body></html>"
+    let opts = Options {url:"https://site.test/",operation:"astJson",ast:true,repair_html:true,fragment_html:true}
+    let expected = execute("<title>Title</title>Text<p>End</p>",opts)
+    assert(execute(source,opts) == expected)
+    repair_stream(source,opts,expected)
+    let doc = repair_tree(source,false)?
+    assert(doc.nodes[0].tag == "html" && doc.nodes[1].tag == "head")
+}
+
+test "wrong table end tags cannot eject content from cells" {
+    for close in ["</thead>","</tfoot>","</colgroup>","</caption>","</th>"] {
+        repair_table("<table><td>${close}A","<table><tbody><tr><td>A</td></tr></tbody></table>")?
+    }
+    repair_table("<table><thead><td></tbody>A","<table><thead><tr><td>A</td></tr></thead></table>")?
+}
+
+test "repair respects scope boundaries and optional endings" {
+    compare_tree("<p><object><p>X","<p><object><p>X</p></object></p>")?
+    compare_tree("<p><applet><p>X","<p><applet><p>X</p></applet></p>")?
+    compare_tree("<span><button>foo</span>bar","<span><button>foobar</button></span>")?
+    compare_tree("<ruby><div><p><rt>","<ruby><div><p></p><rt>")?
+    compare_tree("<option><span><option>X","<option><span><option>X</option></span></option>")?
+    compare_tree("<nobr>A<nobr>B","<nobr>A</nobr><nobr>B</nobr>")?
+    let ast = repair_tree("<basefont>A<bgsound>B",false)?
+    assert(ast.nodes[0].end == .Some(1) && ast.nodes[2].end == .Some(3))
+}
+
+test "integration points stop HTML paragraph and block lookup but keep formatting inside" {
+    for point in ["<svg><desc>","<svg><foreignObject>","<math><mo>","<math><mtext>"] {
+        let t = repair_tree("<p>${point}<p>xy",false)?
+        assert(t.nodes[0].end == .Some(5) && t.nodes[3].tag == "p")
+        let inside = repair_tree("<div>${point}<p></div>xy",false)?
+        assert(inside.nodes[0].end == .Some(5))
+    }
+    compare_tree("<svg><foreignObject><p><i></p>a","<svg><foreignObject><p><i></i></p><i>a</i>")?
+}
+
+test "formatting end tags respect cell and object markers" {
+    compare_tree("<b><table><td></b><i></table>X","<b><table><tr><td><i></i></td></tr></table>X</b>")?
+    let anchor = repair_tree("<a>aa<marquee>aa<a>bb</marquee>aa",false)?
+    assert(anchor.nodes[0].end == .Some(7) && anchor.nodes[4].tag == "a")
+}
+
+test "caption and column modes cannot contain rows" {
+    repair_table("<table><caption><td>","<table><caption></caption><tbody><tr><td></td></tr></tbody></table>")?
+    repair_table("<table><caption><select><tr>","<table><caption><select></select></caption><tbody><tr></tr></tbody></table>")?
+    compare_tree("<table><colgroup><tbody><col><tr>","<table><colgroup></colgroup><tbody></tbody><colgroup><col></colgroup><tr></tr></table>")?
+}
+
+test "template contents keep an independent insertion mode" {
+    compare_tree("<template><tr></tr><td>a","<template><tr></tr><tr><td>a")?
+    compare_tree("<template><td></td><tbody><td></td>","<template><td></td><td></td>")?
+    compare_tree("<template><col><div>foo","<template><col>")?
+    compare_tree("<template><div><tr>A</tr></div>","<template><div>A</div>")?
+    compare_tree("<template><table></template><span>A","<template><table></table></template><span>A")?
+}
+
+test "a form directly in a table is detached from its children" {
+    let t = repair_tree("<table><form><input type=hidden><input></form><div></div></table>",true)?
+    assert(t.nodes[3].tag == "form" && t.nodes[3].end == .Some(4) && t.nodes[4].tag == "input")
+    let u = repair_tree("<table><form></table><form>",true)?
+    assert(u.nodes.len() == 2)
+}
+
+test "formatting fostered before a table is reconstructed after it" {
+    repair_table("<table><b><tr><td>aaa</td></tr>bbb</table>ccc",
+        "<b></b><b>bbb</b><table><tbody><tr><td>aaa</td></tr></tbody></table><b>ccc</b>")?
+    repair_table("<table><i>a<b>b<div>c</i>",
+        "<i>a<b>b</b></i><b><div><i>c</i></div></b><table></table>")?
+}
+
+test "fostered end tags do not close ancestors outside the table" {
+    let a = repair_tree("<a><table><a>",false)?
+    assert(a.nodes[0].end == .Some(3) && a.nodes[1].end == .Some(2))
+    let b = repair_tree("a<i>b<table>c<b>d</i>e</b>f",false)?
+    assert(b.nodes[1].end == .Some(7) && b.nodes[4].value == .Some("de"))
+}
+
+test "a form end with open descendants releases only the form association" {
+    let a = repair_tree("<form><div></form><div>",false)?
+    assert(a.nodes[0].end == .Some(3) && a.nodes[1].end == .Some(3))
+    let b = repair_tree("<form><table></form><form></table></form>",false)?
+    assert(b.nodes.len() == 3 && b.nodes[1].end == .Some(3))
+}
+
+test "nested fostered anchors detach outer anchor after the table" {
+    let source = "<a href='/a'>a<table><a href='/b'>b<tr><td></td></tr>x</table>c"
+    let ast = repair_tree(source,true)?
+    assert(ast.nodes[0].end == .Some(10) && ast.nodes[10].tag == "a")
+    assert(ast.nodes[10].attributes[0].value == "/b" && ast.nodes[11].value == .Some("c"))
+}
+
+test "foster reconstruction distinguishes table spaces and inline spaces" {
+    let page = repair_tree("<table><center> <font>a</center> <img> <tr><td> </td> </tr> </table>",true)?
+    assert(page.nodes.len() == 15 && page.nodes[4].end == .Some(7) && page.nodes[8].value == .Some(" "))
+    let nested = repair_tree("<table><i>a<b>b<div>c<a>d</i>e</b>f",true)?
+    assert(nested.nodes.len() == 16 && nested.nodes[5].tag == "div" && nested.nodes[6].tag == "b")
+}
+
+test "formatting markers use the cell depth including generated rows" {
+    let source = "<a><table><td><a><table></table><a></tr><a></table><b>X</b>C<a>Y"
+    for implicit in [true,false] {
+        let doc = repair_tree(source,implicit)?
+        let outside = if implicit { 9u64 } else { 8u64 }
+        assert(doc.nodes[0].end == .Some(outside))
+        assert(doc.nodes[outside].tag == "a" && doc.nodes[outside].end == .Some(outside+4))
+    }
+}
+
+// Additional cases from WPT html/syntax/parsing/resources at 38815ba2.
+// Use the current special-element and template semantics, including where
+// an older parser's div projection differs from the WPT expectation.
+test "search is a special element for adoption and generic end tags" {
+    compare_tree("<a><search>x</a>y","<a></a><search><a>x</a>y</search>")?
+    compare_tree("<a><search>x<p>y<a>z","<a></a><search><a>x</a><p><a>y</a><a>z</a></p></search>")?
+    compare_tree("<x><search></x>y","<x><search>y</search></x>")?
+}
+
+test "only unclosed fostered markers isolate active anchors after a table" {
+    for tag in ["marquee","object","applet"] {
+        let open = repair_tree("<a><table><${tag}></table><a>Z",false)?
+        assert(open.nodes[0].end == .Some(5) && open.nodes[1].tag == tag && open.nodes[2].tag == "table")
+        assert(open.nodes[3].tag == "a" && open.nodes[4].value == .Some("Z"))
+        let closed = repair_tree("<a><table><${tag}></${tag}></table><a>Z",false)?
+        assert(closed.nodes[0].end == .Some(3) && closed.nodes[3].tag == "a")
+    }
+}
+
+test "form release closes at the end of the last open descendant" {
+    compare_tree("<br>BC<form>D<div>E</form>F</div>G","<br>BC<form>D<div>EF</div></form>G")?
+    compare_tree("<form><p>A</form>B","<form><p>A</p></form>B")?
+    compare_tree("<form><p><i>A</form>B</i>C</p>D","<form><p><i>AB</i>C</p></form>D")?
+    compare_tree("<form><div>D</form>E</div><form>F","<form><div>DE</div></form><form>F</form>")?
+}
+
+test "forms in template tables do not set a document form pointer" {
+    let a = repair_tree("<template><table><form></table></template>",true)?
+    assert(a.nodes.len() == 3 && a.nodes[2].tag == "form" && a.nodes[2].end == .Some(3))
+    let b = repair_tree("<template><table><form><input type=hidden></table></template><form>",true)?
+    assert(b.nodes.len() == 5 && b.nodes[2].end == .Some(3) && b.nodes[3].tag == "input" && b.nodes[4].tag == "form")
+    compare_tree("<template><br>BC<form>D<div>E</form>F</div>G</template>",
+        "<template><br>BC<form>D<div>E</div></form>FG</template>")?
+}
+
+test "the table remains in its parent when fostered tags imply an end" {
+    let a = repair_tree("<button><span><table><button>OK</button></table>After",true)?
+    assert(a.nodes[0].end == .Some(6) && a.nodes[1].end == .Some(6))
+    assert(a.nodes[2].tag == "button" && a.nodes[2].end == .Some(4) && a.nodes[4].tag == "table")
+    let b = repair_tree("<h1><table><h2>Title</h2></table>After",true)?
+    assert(b.nodes[0].end == .Some(5) && b.nodes[1].end == .Some(3) && b.nodes[3].tag == "table")
+    let c = repair_tree("<dl><dd><span><table><dt>Test</dt></table>After",true)?
+    assert(c.nodes[1].end == .Some(7) && c.nodes[2].end == .Some(7) && c.nodes[3].tag == "dt")
+    let d = repair_tree("<button><span><table><button><a>OK</a></button></table>After",true)?
+    assert(d.nodes[1].end == .Some(7) && d.nodes[3].tag == "a" && d.nodes[5].tag == "table")
+}

@@ -1,7 +1,6 @@
+import { parseHtml, parseHtmlSync } from "@citation-media/html-parser";
+import type { ParseOptions } from "@citation-media/html-parser";
 import { describe, expect, test } from "vitest";
-
-import { parseHtml, parseHtmlSync } from "../src/index.ts";
-import type { ParseOptions } from "../src/index.ts";
 
 const url = "https://example.com/";
 

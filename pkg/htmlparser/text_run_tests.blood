@@ -1,0 +1,92 @@
+namespace htmlparser;
+
+test "mixed projections consume long text without holding a second full text node" {
+    let chunk = ""
+    for _ in 0..1024 { chunk.push("   a\t🐾&amp;\r") }
+    for tree in [false,true] {
+        let opts = Options {url:"https://site.test/",positions:true,images:true,hydration:true,ast:tree,markdown:tree,text:true,max_length:4}
+        let input = "<main>"
+        let s = stream(opts.clone())
+        s.push(input,false)
+        for _ in 0..12 {
+            s.push(chunk,false)
+            input.push(chunk)
+            assert(s.pending.len() < 64)
+        }
+        let end = "\n<img src='picture.png'></main>"
+        input.push(end)
+        s.push(end,true)
+        let actual = ""
+        while s.next() is .Some(row) { actual.push(row) }
+        assert(actual == execute(input,opts))
+    }
+}
+
+test "position counts handle whitespace and references across arbitrary chunks" {
+    let opts = Options {url:"https://site.test/",positions:true,images:true,markdown:true,headings:true,ast:true,text:true}
+    for text in ["  a\t \r\n b\u{a0}\t","x\u{a0} \t\u{3000}\r\n😎 \u{3000} \t  ","\u{a0} \r \n\u{3000}","\tA&amp;\r\n &nbsp; &amp;\r \t&#x1F44D;\t"] {
+        let s = stream(opts.clone())
+        s.push("<h2>",false)
+        let i: u64 = 0
+        while i < text.len() {
+            let stop = i+std.text.scalar_len(text.byte(i))
+            s.push(text[i..stop],false)
+            i = stop
+        }
+        s.push("</h2><img src='x'>",true)
+        let expected = collapse(html.decode_entities(text.replace("\r\n","\n").replace("\r","\n")))
+        assert(s.views[0].page.flow == length(std.text.trim_view(expected)))
+        let actual = ""
+        while s.next() is .Some(row) { actual.push(row) }
+        assert(actual == execute("<h2>$text</h2><img src='x'>",opts))
+    }
+}
+
+test "position-only streaming preserves unexpected text in the source head and skips raw bodies" {
+    let opts = Options {url:"https://site.test/",positions:true,images:true}
+    let block = "b"
+    for _ in 0..11 { block.push(block.clone()) }
+    for tag in ["head","script","style","header","nav","template","svg","div"] {
+        let start = "<$tag>"
+        let end = "</$tag><img src=x>"
+        let src = "$start$block$end"
+        let s = stream(opts.clone())
+        s.push(start,false)
+        s.push(block,false)
+        s.push(end,true)
+        let actual = ""
+        while s.next() is .Some(row) { actual.push(row) }
+        let expected = execute(src,opts)
+        assert(actual == expected)
+        let raw = parse_ast(src,opts.url) ?? fail std.NotFound {}
+        assert(project_json(std.json.encode(raw),opts) == .Some(expected))
+    }
+}
+
+test "repair joins text across ignored syntax for direct, replay and stream projections" {
+    for fragment in [false,true] {
+        for content in [false,true] {
+            let opts = Options {url:"https://site.test/",text:true,markdown:true,content_only:content,repair_html:true,fragment_html:fragment}
+            for input in [
+                "B </noscript>&nbsp;<i>a</i>",
+                "A\\</h2>[b]",
+                "[b]</noscript>\\",
+                "A &amp;cop</bogus>y; &lt;</form>em&gt;",
+                "<b>A\\</bogus> [c] </b> <span>\\</span>",
+                "<div>B </noscript>&nbsp;C</div>",
+                "<p>A </nope>&nbsp;</p>X\\<!-- split -->[B]",
+                "<main>\\<table> [a]<tr><td>cell</table>next</main>",
+            ] {
+                let ast = parse_ast(input,opts.url,true) ?? fail std.NotFound {}
+                let expected = extract_ast(ast,opts)
+                assert(execute(input,opts) == expected)
+                let s = stream(opts.clone())
+                for i in 0..input.len() { s.push(input[i..i+1],false) }
+                s.push("",true)
+                let raw = ""
+                while s.next() is .Some(chunk) { raw.push(chunk) }
+                assert(raw == expected)
+            }
+        }
+    }
+}

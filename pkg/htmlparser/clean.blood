@@ -1,0 +1,193 @@
+namespace htmlparser;
+
+@derive(Copy,std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct Remove {
+    scripts: bool = false, styles: bool = false, comments: bool = false,
+    cookie_consent: bool = false, aria_hidden: bool = false, images: bool = false,
+    classes: bool = false, ids: bool = false, meta: bool = false,
+    link_tags: bool = false, hyphenation: bool = false,
+}
+
+priv fn binary(s: str) -> bool {
+    if s.len() < 16 { return false }
+    if has_part(lower(s),["8bim","exif","photoshop 3.0","adobe xmp core","xmpmeta","rdf:rdf","xpacket"]) { return true }
+    let count: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0 { return true }
+        if c < 32 && c != 9 && c != 10 && c != 13 { count += 1 }
+    }
+    count > 20 || count*20 > length(s)
+}
+
+priv fn unhyphenate(raw: str) -> str {
+    let src = raw.replace("­","")
+    let result = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        if src.byte(i) == 38 {
+            let j = i + 1
+            if matches(src,j,"#") {
+                j += 1
+                let hex = matches(src,j,"x")
+                if hex { j += 1 }
+                while j < src.len() && src.byte(j) == 48 { j += 1 }
+                if hex && matches(src,j,"ad;") { j += 3 }
+                else if !hex && matches(src,j,"173;") { j += 4 }
+                else { j = i }
+            } else if matches(src,j,"shy;") { j += 4 }
+            else { j = i }
+            if j > i {
+                result.push(src[start..i])
+                start = j
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    result.push(src[start..src.len()])
+    result
+}
+
+priv fn remove_element(r: Remove, f: Frame) -> bool {
+    let tag = f.tag
+    if tag.contains(":") || (r.scripts && tag == "script") || (r.styles && (tag == "style" || tag == "svg")) ||
+        (r.meta && tag == "meta") || (r.link_tags && tag == "link") || (r.hyphenation && tag == "wbr") ||
+        (r.images && one_of(tag," img picture figure ")) { return true }
+    if r.aria_hidden {
+        if readers(tag,f.attrs) { return true }
+        for word in std.text.split_whitespace(attr(f.attrs,"class")) {
+            if one_of(word," sr-only visually-hidden screen-reader-text skip-link ") { return true }
+        }
+    }
+    false
+}
+
+priv fn unwrap(mut p: Page, opts: Options, f: Frame) -> bool {
+    if !opts.links || f.tag != "a" { return false }
+    let href = attr(f.attrs,"href")
+    if href.is_empty() { return false }
+    let link = target(mut p,href)
+    let url = link.text
+    if opts.kinds is .Some(kinds) && !kinds.contains(link.kind) { return true }
+    !opts.downloads && download(url)
+}
+
+// Copy unmodified spans verbatim, preserving entity spelling and quoting.
+priv fn clean_page(src: str, tokens: [u32], opts: Options, mut p: Page) -> str {
+    let r = opts.remove
+    let consent: Option<Rule> = if r.cookie_consent { compile_rule(std.text.join(consent_list(),","),"",.Select) } else { .None }
+    let stack: Vec<Frame> = []
+    let output = ""
+    let i: u64 = 0
+    while i < tokens.len() {
+        let kind = tokens[i]
+        let start = tokens[i+1].to_u64()
+        let end = tokens[i+2].to_u64()
+        let raw = src[start..end].clone()
+        let count = tokens[i+3].to_u64()
+        i += 4
+        let n = stack.len()
+        let parent = if n > 0 { stack[n-1].scope } else { Scope { collecting:opts.context.is_empty() } }
+        if kind == TEXT || kind == htmltokens.CDATA || kind == DECL {
+            if parent.skipped || !parent.collecting { continue }
+            if kind == DECL {
+                if !raw.starts_with("<!--") || (!r.comments && !has_part(lower(raw),["xpacket","xmpmeta","rdf:rdf","adobe xmp core","exif","8bim"])) { output.push(raw) }
+            } else if !binary(raw) {
+                if r.hyphenation { output.push(unhyphenate(raw)) } else { output.push(raw) }
+            }
+            continue
+        }
+        let name = lower(raw)
+        let last = if count == 0 { end } else { tokens[i+count*4-1].to_u64() }
+        let stop = (src.find_from(">",last) ?? (src.len()-1))+1
+        if kind == CLOSE {
+            i += count*4
+            let j = n
+            while j > 0 {
+                j -= 1
+                if stack[j].tag == name {
+                    if stack[j].capture { output.push(src[start-2..stop]) }
+                    while stack.len() > j { let _ = stack.pop() catch { std.NotFound { .. } => break } }
+                    break
+                }
+            }
+            continue
+        }
+        let f = Frame { tag:name, scope:parent, attrs:Attrs {} }
+        let retained = src[start-1..end].clone()
+        let changed = false
+        for _ in 0..count {
+            let at = tokens[i].to_u64()
+            let key = lower(src[at..tokens[i+1].to_u64()].clone())
+            let a = tokens[i+2].to_u64()
+            let b = tokens[i+3].to_u64()
+            let v = src[a..b].clone()
+            f.attrs.insert(key.clone(),html.decode_entities_in(v,.Attribute))
+            if (r.classes && key == "class") || (r.ids && key == "id") || (r.styles && key == "style") || binary(v) {
+                changed = true
+            } else {
+                let to = if b < stop && (src.byte(b) == 34 || src.byte(b) == 39) { b+1 } else { b }
+                retained.push(" ")
+                retained.push(src[at..to].trim())
+            }
+            i += 4
+        }
+        if f.tag == "base" { read_base(mut p,f.tag,f.attrs,true) }
+        if !opts.context.is_empty() { select_frame(mut p,opts,mut stack,mut f) }
+        f.scope.skipped = parent.skipped || remove_element(r,f)
+        if consent is .Some(rule) && matches_rule(rule,stack,f) { f.scope.skipped = true }
+        f.capture = f.scope.collecting && !f.scope.skipped && !unwrap(mut p,opts,f)
+        if f.capture {
+            if changed { output.push(retained)
+                output.push(if kind == EMPTY { "/>" } else { ">" })
+            } else { output.push(src[start-1..stop]) }
+        }
+        if kind != EMPTY && !void_tag(f.tag) { stack.push(f) }
+    }
+    std.json.encode(output)
+}
+
+priv fn consent_list() -> Vec<str> {
+    [
+  "#BorlabsCookieBox",
+  "[id^='brlbs-cmpnt']",
+  "[class^='brlbs-cmpnt']",
+  ".brlbs-cmpnt-dialog",
+  "[consent-skip-blocker]",
+  "#CybotCookiebotDialog",
+  "#usercentrics-root",
+  "#usercentrics-cmp-ui",
+  ".cmplz-cookiebanner",
+  "#cmplz-cookiebanner-container",
+  ".cky-consent-container",
+  "#cookie-law-info-bar",
+  "#onetrust-consent-sdk",
+  "#onetrust-banner-sdk",
+  ".klaro",
+  "#ccm-widget",
+  ".ccm-root",
+  ".rcb-banner",
+  "[id^='real-cookie-banner']",
+  "#cmpbox",
+  "#cmpbox2",
+  ".cmpboxBG",
+  "#cc-main",
+  "#didomi-host",
+  "[id^='sp_message_container']",
+  ".qc-cmp2-container",
+  "#truste-consent-track",
+  "#moove_gdpr_cookie_info_bar",
+  "[id*='cookie-banner' i]",
+  "[id*='cookiebanner' i]",
+  "[id*='consent-banner' i]",
+  "div[class*='consent-banner']",
+  "div[id*='consent-modal']",
+  "div[class*='consent-modal']",
+  "div[id*='consent-wrapper']",
+  "div[class*='consent-wrapper']",
+    ]
+}

@@ -1,0 +1,100 @@
+namespace htmlparser;
+
+// Most frames need neither an attribute index nor per-type sibling counts.
+// Keep the table's five buffers off the stack until the first insertion.
+priv struct NameIndex { table: Vec<Map<str,u64>> = [] }
+
+priv fn name_position(index: NameIndex, key: str) -> Option<u64> {
+    if index.table.is_empty() { return .None }
+    .Some(index.table[0].get(key) ?? return .None)
+}
+
+priv fn index_name(mut index: NameIndex, move key: str, value: u64) {
+    if index.table.is_empty() {
+        index.table = Vec.with_capacity<Map<str,u64>>(1)
+        index.table.push(Map.new())
+    }
+    index.table[0].insert(key,value)
+}
+
+// A typical element has just a few attributes. Store those in source order in
+// one allocation. Index larger lists to bound duplicate checks on dense tags.
+@derive(std.Json)
+pub struct Attribute { key: str, value: str }
+pub struct Attrs {
+    source_id: u64 = 0,
+    entries: Vec<Attribute> = [],
+    priv index: NameIndex = NameIndex {},
+}
+
+priv const INDEX_AT: u64 = 12
+
+pub fn Attrs.find(a: Attrs, key: str) -> u64 {
+    let n = a.entries.len()
+    if n >= INDEX_AT { return name_position(a.index,key) ?? n }
+    for i in 0..n { if a.entries[i].key == key { return i } }
+    n
+}
+
+pub fn Attrs.contains(a: Attrs, key: str) -> bool { a.find(key) < a.entries.len() }
+
+pub fn Attrs.get_view(a: Attrs, key: str) -> Option<view str> from { a } {
+    let i = a.find(key)
+    if i == a.entries.len() { return .None }
+    .Some(a.entries[i].value)
+}
+
+pub fn Attrs.get_cloned(a: Attrs, key: str) -> Option<str> {
+    if a.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+priv fn attr(a: Attrs, key: str) -> str {
+    if a.get_view(key) is .Some(v) { return v.to_owned() }
+    ""
+}
+
+pub fn Attrs.append(mut a: Attrs, move key: str, move value: str) {
+    let n = a.entries.len()
+    if n+1 == INDEX_AT {
+        for i in 0..n { index_name(mut a.index,a.entries[i].key.clone(),i) }
+    }
+    if n+1 >= INDEX_AT { index_name(mut a.index,key.clone(),n) }
+    a.entries.push(Attribute { key:key, value:value })
+}
+
+pub fn Attrs.insert(mut a: Attrs, move key: str, move value: str) {
+    let i = a.find(key)
+    if i == a.entries.len() { a.append(key,value) }
+    else { a.entries[i].value = value }
+}
+
+pub fn Attrs.keys(a: Attrs) -> Vec<str> {
+    let result: Vec<str> = []
+    for entry in a.entries { result.push(entry.key.clone()) }
+    result
+}
+
+pub fn Attrs.as_map(a: Attrs) -> Map<str,str> {
+    let result: Map<str,str> = Map.new()
+    for entry in a.entries { result.insert(entry.key.clone(),entry.value.clone()) }
+    result
+}
+
+priv fn from_map(map: Map<str,str>) -> Attrs {
+    let attrs = Attrs {}
+    for key in map.keys_view() { attrs.append(key.clone(),map.get(key) ?? "") }
+    attrs
+}
+
+priv fn normalized_name(move s: str) -> str {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 0 { return lower(s.replace("\u{0}","�")) }
+        if c >= 65 && c <= 90 {
+            if s.contains("\u{0}") { return lower(s.replace("\u{0}","�")) }
+            return lower(s)
+        }
+    }
+    s
+}

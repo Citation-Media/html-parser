@@ -1,7 +1,6 @@
+import { hidesContent, parseHtml } from "@citation-media/html-parser";
+import type { HiddenRule } from "@citation-media/html-parser";
 import { expect, test } from "vitest";
-
-import { hidesContent, parseHtml } from "../src/index.ts";
-import type { HiddenRule } from "../src/index.ts";
 
 const url = "https://firma.de/";
 

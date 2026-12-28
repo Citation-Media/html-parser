@@ -1,0 +1,182 @@
+namespace htmlparser;
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct SourceAttribute {
+    key: str, start_byte: u64, end_byte: u64,
+    @std.Json(omit_empty:true) value_start_byte: Option<u64> = .None,
+    @std.Json(omit_empty:true) value_end_byte: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct SourceLocation {
+    tag: str, start_byte: u64, end_byte: u64, line: u64, column_byte: u64,
+    @std.Json(omit_empty:true) attributes: Vec<SourceAttribute> = [],
+    @std.Json(omit_empty:true) ast_index: Option<u64> = .None,
+}
+
+priv struct SourceFrame {
+    tag: str, offset: u64, mode: htmltokens.Space, hidden: bool, inert: bool, control: bool,
+}
+
+pub struct SourceAudit {
+    priv frames: Vec<SourceFrame> = [], priv ids: Set<str> = Set.new(),
+    priv heading: u8 = 0, priv main: bool = false,
+    priv starts: Vec<u64> = [], priv bytes: u64 = 0, priv cr: bool = false,
+    locations: Vec<SourceLocation> = [],
+}
+
+priv fn reports(o: Options) -> bool { o.diagnostics || o.detailed_diagnostics }
+
+// One index for the original decoded input. A delayed table/adoption
+// diagnostic can refer to an earlier chunk after the chunk was released.
+priv fn index_lines(mut a: SourceAudit, b: [u8]) {
+    if b.is_empty() { return }
+    let i: u64 = 0
+    if a.cr && b[0] == 10 {
+        a.starts[a.starts.len()-1] += 1
+        i = 1
+    }
+    while i < b.len() {
+        i = std.bytes.find_byte2(b,i,b.len(),13,10)
+        if i == b.len() { break }
+        if b[i] == 13 && i+1 < b.len() && b[i+1] == 10 { i += 1 }
+        i += 1
+        a.starts.push(a.bytes+i)
+    }
+    a.cr = b[b.len()-1] == 13
+    a.bytes += b.len()
+}
+
+priv fn SourceAudit.position(a: SourceAudit, pos: u64) -> (u64,u64) {
+    let lo: u64 = 0
+    let hi = a.starts.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if a.starts[mid] <= pos { lo = mid+1 } else { hi = mid }
+    }
+    let start = if lo == 0 { 0u64 } else { a.starts[lo-1] }
+    (lo+1,pos-start+1)
+}
+
+priv fn optional_end(name: str) -> bool {
+    one_of(name," html head body p li dt dd rt rp rb rtc optgroup option colgroup thead tbody tfoot tr td th ")
+}
+
+priv fn audit_close(mut p: Page, tag: str, offset: u64) {
+    let n = p.source.frames.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if p.source.frames[i].tag == tag {
+            for j in i+1..n {
+                if !optional_end(p.source.frames[j].tag) {
+                    report_source(mut p,"misnested-tag",offset,tag.len())
+                    break
+                }
+            }
+            p.source.frames.truncate(i)
+            return
+        }
+        if p.source.frames[i].tag == "template" { break }
+    }
+    let code = if void_tag(tag) { "void-end-tag" } else { "stray-end-tag" }
+    report_source(mut p,code,offset,tag.len())
+}
+
+// A legal omitted end is also a visibility boundary. Only retire the
+// current optional element, never repair through a required end tag.
+priv fn omitted_before(prev: str, tag: str) -> bool {
+    match prev {
+        "head" => !classify(tag).head_element && tag != "template" && tag != "head"
+        "p" => classify(tag).closes_p || one_of(tag," hgroup th td tr tbody tfoot ")
+        "li" => tag == "li"
+        "dt" | "dd" => tag == "dt" || tag == "dd"
+        "rt" | "rp" => tag == "rp" || tag == "rt"
+        "option" => tag == "option" || tag == "optgroup" || tag == "hr"
+        "optgroup" => tag == "optgroup" || tag == "hr"
+        "colgroup" => tag != "col" && tag != "template"
+        "td" | "th" => one_of(tag," td th tr tbody tfoot ")
+        "tr" => tag == "tr" || tag == "tbody" || tag == "tfoot"
+        "thead" | "tbody" => tag == "tbody" || tag == "tfoot"
+        _ => false
+    }
+}
+
+priv fn audit_open(mut p: Page, tag: str, a: Attrs, offset: u64, empty: bool, id_start: u64, id_stop: u64) {
+    let n = p.source.frames.len()
+    while n > 0 && p.source.frames[n-1].mode == .Html && omitted_before(p.source.frames[n-1].tag,tag) {
+        n -= 1
+        p.source.frames.truncate(n)
+    }
+    let parent = if n == 0 { p.fragment } else { p.source.frames[n-1].mode }
+    let mode = htmltokens.child_space(parent,tag,tag == "annotation-xml" && htmltokens.html_encoding(attr(a,"encoding")))
+    let inert = tag == "template" || (n > 0 && p.source.frames[n-1].inert)
+    let hidden = (n > 0 && p.source.frames[n-1].hidden) || hidden_mark(tag,a)
+    let control = n > 0 && p.source.frames[n-1].control
+    if !inert && id_stop > id_start {
+        let id = attr(a,"id")
+        if !id.is_empty() && !p.source.ids.insert(id) { report_source(mut p,"duplicate-id",id_start,id_stop-id_start) }
+    }
+    if mode == .Html {
+        if tag == "html" && attr(a,"lang").trim().is_empty() { report_source(mut p,"missing-lang",offset,tag.len()) }
+        if !hidden {
+            if tag == "img" && !a.contains("alt") { report_source(mut p,"missing-alt",offset,tag.len()) }
+            if tag == "main" || std.text.eq_ignore_ascii_case(attr(a,"role"),"main") {
+                if p.source.main { report_source(mut p,"multiple-main",offset,tag.len()) }
+                p.source.main = true
+            }
+            if is_heading(tag) {
+                let level = tag.byte(1)-48
+                if p.source.heading > 0 && level > p.source.heading+1 { report_source(mut p,"heading-level-skip",offset,tag.len()) }
+                p.source.heading = level
+            }
+            let container = tag == "button" || (tag == "a" && a.contains("href"))
+            if control && (container || tag == "select" || tag == "textarea" ||
+               (tag == "input" && !std.text.eq_ignore_ascii_case(attr(a,"type"),"hidden"))) {
+                report_source(mut p,"nested-interactive",offset,tag.len())
+            }
+            control = control || container
+        }
+        if void_tag(tag) || one_of(tag," frame basefont bgsound ") { return }
+        if empty { report_source(mut p,"non-void-self-closing",offset,tag.len()) }
+    } else if empty { return }
+    p.source.frames.push(SourceFrame {tag:tag.clone(),offset,mode,hidden,inert,control})
+}
+
+priv fn finish_audit(mut p: Page) {
+    while !p.source.frames.is_empty() {
+        let f = p.source.frames.pop() ?? break
+        if !optional_end(f.tag) { report_source(mut p,"unclosed-tag",f.offset,f.tag.len()) }
+    }
+    for d in mut p.diagnostics {
+        let (line,col) = p.source.position(d.start_byte)
+        d.line = .Some(line)
+        d.column_byte = .Some(col)
+    }
+    p.source.starts = []
+    p.source.ids = Set.new()
+}
+
+// Attribute values are half-open ranges without quotation marks.
+// A missing '=' has no value range, unlike an explicit empty value.
+priv fn source_attribute(src: [u8], base: u64, tape: [u32], i: u64, key: str) -> SourceAttribute {
+    let end = tape[i+1].to_u64()
+    let a = SourceAttribute {key:key.clone(),start_byte:base+tape[i].to_u64(),end_byte:base+end}
+    let eq = skip_space(src,end)
+    if eq < src.len() && src[eq] == 61 {
+        a.value_start_byte = .Some(base+tape[i+2].to_u64())
+        a.value_end_byte = .Some(base+tape[i+3].to_u64())
+    }
+    a
+}
+
+priv fn record_open(mut audit: SourceAudit, src: [u8], base: u64, start: u64, tail: u64,
+                    name: str, move attributes: Vec<SourceAttribute>) -> u64 {
+    let first = base+start-1
+    let end = std.bytes.find_byte(src,tail,src.len(),62)
+    let (line,column) = audit.position(first)
+    audit.locations.push(SourceLocation {tag:name.clone(),start_byte:first,end_byte:base+end+1,line,column_byte:column,attributes})
+    audit.locations.len()
+}

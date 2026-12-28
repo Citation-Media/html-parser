@@ -1,6 +1,5 @@
+import { cleanHtml } from "@citation-media/html-parser";
 import { expect, test } from "vitest";
-
-import { cleanHtml } from "../src/index.ts";
 
 const url = "https://example.com/";
 

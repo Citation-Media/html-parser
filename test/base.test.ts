@@ -1,6 +1,5 @@
+import { parseHtml, parseHtmlSync } from "@citation-media/html-parser";
 import { describe, expect, test } from "vitest";
-
-import { parseHtml, parseHtmlSync } from "../src/index.ts";
 
 const url = "https://firma.de/leistungen/web/";
 

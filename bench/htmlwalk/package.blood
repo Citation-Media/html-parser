@@ -1,6 +1,0 @@
-Package {
-    name: "htmlwalk"
-    src: "."
-    caps: []
-    deps: [Dep { name: "htmltokens" }, Dep { name: "html", source: .Blood }]
-}

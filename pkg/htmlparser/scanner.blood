@@ -1,0 +1,22 @@
+namespace htmlparser;
+
+// Offsets are UTF-8 byte positions in the input string.
+// Records are [kind, start, end, attribute count], followed by that many
+// [key start, key end, value start, value end] records. Incomplete tags at
+// EOF are discarded. Dense input grows the vector without rescanning HTML.
+priv const WORD_LIMIT: u64 = 8388608
+priv const TEXT: u32 = htmltokens.TEXT
+priv const OPEN: u32 = htmltokens.OPEN
+priv const CLOSE: u32 = htmltokens.CLOSE
+priv const EMPTY: u32 = htmltokens.EMPTY
+priv const DECL: u32 = htmltokens.DECL
+
+priv fn space(c: u8) -> bool { htmltokens.space(c) }
+priv fn alpha(c: u8) -> bool { std.text.is_ascii_alpha(c) }
+priv fn matches(src: [u8], pos: u64, word: str) -> bool { htmltokens.matches(src,pos,word) }
+priv fn skip_declaration(src: [u8], pos: u64) -> u64 { htmltokens.skip_declaration(src,pos) }
+priv fn skip_space(src: [u8], pos: u64) -> u64 { htmltokens.skip_space(src,pos) }
+
+priv fn tokenize(src: [u8], mut out: Vec<u32>, preserve: bool) -> bool {
+    htmltokens.tokenize(src,mut out,preserve,WORD_LIMIT)
+}

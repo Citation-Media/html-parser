@@ -26,15 +26,11 @@ jobs:
           node-version: "24"
           cache: npm
 
-      - name: Install
+      - name: Set up Blood and the Wasm linker
+        run: bash .github/setup-blood.sh
+
+      - name: Install and build
         run: npm ci
 
-      - name: Lint, format, and types
-        run: npm run check
-
-      # The suite runs in workerd, the Workers runtime, and in Node; cleanHtml only in workerd.
-      - name: Test
-        run: npm test
-
-      - name: Build
-        run: npm run build
+      - name: Check both runtimes, Git dependencies and the packed release
+        run: npm run release:check

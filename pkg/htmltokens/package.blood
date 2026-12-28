@@ -1,0 +1,6 @@
+Package {
+    name: "htmltokens"
+    version: "0.10.0"
+    src: "."
+    caps: []
+}

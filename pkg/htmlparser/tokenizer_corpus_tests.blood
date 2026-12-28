@@ -1,0 +1,102 @@
+namespace htmlparser;
+
+// Original inputs covering tokenizer cases from htmlparser2's Parser.spec.ts
+// and Tokenizer.spec.ts and Lexbor's tag_attr, char_ref and comment suites.
+// Split before and after each byte, even inside a multibyte scalar. Exercise
+// both the bounded text path and the path retaining complete AST text nodes.
+priv fn corpus_splits(source: str) {
+    let bytes: [u8] = source
+    for keep_ast in [false,true] {
+        let opts = Options {url:"https://site.test/",text:true,ast:keep_ast,bytes:true,encoding:"utf-8"}
+        let expected = execute(source,opts)
+        for i in 0..(bytes.len()+1) {
+            let parser = stream(opts.clone())
+            let decoder = Decoder {}
+            parser.push(decoder.decode(bytes[0..i],opts,false),false)
+            parser.push(decoder.decode(bytes[i..bytes.len()],opts,true),true)
+            let result = ""
+            while parser.next() is .Some(chunk) { result.push(chunk) }
+            assert(result == expected)
+        }
+    }
+}
+
+test "tokenizer corpus preserves first attributes and ambiguous references in values" {
+    let source = "<A __proto__=x ID=early id=late disabled title='&copyQ &copy= &copy; &#x80;' href=/help/>a&copyQ &copy=</A>"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 2 && ast.nodes[0].tag == "a")
+    let attrs = ast.nodes[0].attributes
+    assert(attrs.len() == 5)
+    assert(attrs[0].key == "__proto__" && attrs[0].value == "x")
+    assert(attrs[1].key == "id" && attrs[1].value == "early")
+    assert(attrs[2].key == "disabled" && attrs[2].value == "")
+    assert(attrs[3].key == "title" && attrs[3].value == "&copyQ &copy= © €")
+    assert(attrs[4].key == "href" && attrs[4].value == "/help/")
+    assert(ast.nodes[1].value == .Some("a©Q ©="))
+    corpus_splits(source)
+}
+
+test "tokenizer corpus distinguishes numeric errors, multi-scalar names and UTF-8" {
+    let source = "<p>&#x80; &#0; &#55296; &#x110000; &#xQ; &NotEqualTilde;💌</p>"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 2)
+    assert(ast.nodes[1].value == .Some("€ � � � &#xQ; ≂\u{338}💌"))
+    corpus_splits(source)
+}
+
+test "tokenizer corpus ignores comments, bogus declarations and unterminated tails" {
+    let source = "<p>one<!-->two<!--->three<!--gone --!>four<!--!>hidden--><!---!>secret--><?xml?><!unknown xyz><!----->five<!--unfinished"
+    let opts = Options {url:"https://site.test/",text:true}
+    assert(execute(source,opts) == r#"{"text":{"content":"onetwothreefourfive","length":19}}"#)
+    corpus_splits(source)
+}
+
+test "tokenizer corpus decodes RCDATA and requires the appropriate end tag" {
+    let source = "<title>Foo<b>&lt;</TiTlE><textarea>A &amp; B </textareaExtra><i></textarea>"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 4)
+    assert(ast.nodes[1].value == .Some("Foo<b><"))
+    assert(ast.nodes[3].value == .Some("A & B </textareaExtra><i>"))
+    corpus_splits(source)
+}
+
+test "tokenizer corpus leaves RAWTEXT literal and plaintext open through EOF" {
+    let source = "<iframe>a &amp; <a></iframe><xmp>b &lt; <b></xmp><noembed>&gt;</noembed><noframes>&quot;</noframes><plaintext>c &lt; </plaintext>gone"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 10)
+    assert(ast.nodes[1].value == .Some("a &amp; <a>"))
+    assert(ast.nodes[3].value == .Some("b &lt; <b>"))
+    assert(ast.nodes[5].value == .Some("&gt;"))
+    assert(ast.nodes[7].value == .Some("&quot;"))
+    assert(ast.nodes[9].value == .Some("c &lt; </plaintext>gone"))
+    corpus_splits(source)
+}
+
+test "tokenizer corpus replaces a null byte inside an attribute" {
+    let source = "<p title='left\u{0}right'>ok</p>"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes[0].attributes[0].value == "left�right")
+    corpus_splits(source)
+}
+
+test "tokenizer corpus ignores a self-closing slash on an HTML script" {
+    let source = "<script/>abc &amp;<p>literal</p></script>ok"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes.len() == 3 && ast.nodes[0].end == .Some(2))
+    assert(ast.nodes[1].value == .Some("abc &amp;<p>literal</p>"))
+    assert(ast.nodes[2].value == .Some("ok"))
+    let opts = Options {url:"https://site.test/",text:true}
+    assert(execute(source,opts) == r#"{"text":{"content":"ok","length":2}}"#)
+    corpus_splits(source)
+}
+
+test "tokenizer corpus keeps a bare closing delimiter at EOF as text" {
+    let source = "<p>before</"
+    let opts = Options {url:"https://site.test/",text:true}
+    assert(execute(source,opts) == r#"{"text":{"content":"before</","length":8}}"#)
+    corpus_splits(source)
+    // The very same prefix can still become a genuine end tag before EOF.
+    let complete = "<p>before</p>after"
+    assert(execute(complete,opts) == r#"{"text":{"content":"before after","length":12}}"#)
+    corpus_splits(complete)
+}

@@ -1,0 +1,62 @@
+namespace htmlparser;
+
+test "incremental semantic projections agree at every boundary" {
+    let html = "<!--x--!><h1>Title</h1><main><p id='a>b'>A &amp; B</p><a href='a'>hey</a><script>1<2</script><img src=x></main>"
+    for context in ["","main","missing"] {
+        let opts = Options {url:"https://site.test",ast:true,context:context.clone(),markdown:true,text:true,links:true,images:true}
+        let expected = execute(html,opts)
+        for i in 0..html.len() {
+            let parser = stream(opts.clone())
+            parser.push(html[0..i],false)
+            parser.push(html[i..html.len()],true)
+            let result = ""
+            while parser.next() is .Some(chunk) { result.push(chunk) }
+            assert(result == expected)
+        }
+    }
+}
+
+test "web compatibility keeps datalist opaque for selectors, forms and text" {
+    let source = "<form><datalist><input name='suggestion'></datalist></form>"
+    let opts = Options { url:"https://site.test", forms:true,text:true }
+    let expected = execute(source,opts)
+    assert(expected.contains("<input name='suggestion'>"))
+    let parser = stream(opts)
+    for i in 0..source.len() { parser.push(source[i..i+1],false) }
+    parser.push("",true)
+    assert(parser.next() == .Some(expected))
+}
+
+test "long text keeps isolated spaces and collapses mixed whitespace" {
+    let text = ""
+    for _ in 0..200 { text.push("test 🦊 ") }
+    assert(collapse(text) == text)
+    let opts = Options {url:"https://site.test",text:true}
+    let clean_line = execute("${text}x",opts)
+    assert(clean_line.contains("${text}x"))
+    for gap in ["  "," \n","\t","\r","\u{c}"] {
+        let raw = "${text}${gap}x"
+        assert(collapse(raw) == "${text}x")
+        assert(execute(raw,opts) == clean_line)
+    }
+}
+
+test "normalization precedes entity decoding and retains literal CR references" {
+    let source = "<a\u{0}B c\u{0}D='e\r\nf\rg&#13;'>A\r\nB\rC&#13;"
+    let ast = parse_ast(source,"https://site.test/") ?? fail std.NotFound {}
+    assert(ast.nodes[0].tag == "a�b")
+    assert(ast.nodes[0].attributes[0].key == "c�d")
+    assert(ast.nodes[0].attributes[0].value == "e\nf\ng\r")
+    assert(ast.nodes[1].value == .Some("A\nB\nC\r"))
+}
+
+test "nested button diagnostic identifies the second name before implicit closure" {
+    let source = "<button>A<button type=button>B</button>"
+    let opts = Options {url:"https://site.test",diagnostics:true}
+    let expected = r#"{"diagnostics":[{"code":"nested-button","startByte":10,"endByte":16}]}"#
+    assert(execute(source,opts) == expected)
+    let parser = stream(opts)
+    for i in 0..source.len() { parser.push(source[i..i+1],false) }
+    parser.push("",true)
+    assert(parser.next() == .Some(expected))
+}

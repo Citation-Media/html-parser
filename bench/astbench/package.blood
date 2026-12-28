@@ -1,0 +1,6 @@
+Package {
+    name: "astbench"
+    src: "."
+    entry: "astbench.main"
+    deps: [Dep { name: "htmlparser" }]
+}

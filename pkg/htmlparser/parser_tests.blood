@@ -1,0 +1,96 @@
+namespace htmlparser;
+
+test "extracts and resolves without a host parser" {
+    let data = run(r#"<a href="x">Hi &amp; Bye</a>"#, r#"{"url":"https://example.org","links":true}"#)
+    assert(data.contains("https://example.org/x"))
+    assert(data.contains("Hi & Bye"))
+    assert(!data.contains("headings"))
+}
+
+test "native head, structured data and cleanup" {
+    let src = r#"<head><title>Easy</title><link rel="canonical" href="/relative"></head><script type="application/ld+json">{"@type":"Book"}</script>"#
+    let data = run(src,r#"{"url":"https://example.org","head":true,"structuredData":true}"#)
+    assert(data.contains("non-absolute-canonical"))
+    assert(data.contains("Book"))
+    let cleaned = run(src,r#"{"url":"https://example.org","operation":"clean","remove":{"scripts":true}}"#)
+    assert(!cleaned.contains("Book"))
+    assert(cleaned.contains("Easy"))
+}
+
+test "declarations and color interpolation stay in Blood" {
+    let css = r#"[{"css":":root { --ink: blue } body { color: var(--ink) }","origin":"inline"}]"#
+    let result = run(css,r#"{"url":"https://example.org","operation":"styles"}"#)
+    assert(result.contains("#0000ff"))
+    assert(result.contains("body"))
+}
+
+test "rejects invalid selectors before extraction" {
+    assert(run("<p>x</p>",r#"{"url":"https://example.org","context":"a:hover"}"#) == "false")
+}
+
+test "root shortcuts exclude non-canonical and ambiguous paths" {
+    assert(plain_root("/news/a.html?id=1&lang=en"))
+    for ref in ["//example.com","/\\example.com","/a/../b","/%2E/a","/#x","/a b","/ü","/file?x='"] {
+        assert(!plain_root(ref))
+    }
+    assert(site_of("WWW.a.b.EXAMPLE.co.uk") == "example.co.uk")
+    assert(download("https://example.com/doc.DOCX?download#file"))
+    assert(!download("https://example.com/page?q=file.pdf"))
+}
+
+test "long nesting with no open paragraph and implied sibling closes" {
+    let src = ""
+    for _ in 0..20000 { src.push("<div>") }
+    src.push("<ul><li>one<li>two</ul><p>three<p>four")
+    let data = run(src,r#"{"url":"https://example.org","select":{"rows":"li, p"}}"#)
+    assert(data.contains(r#""text":"one""#))
+    assert(data.contains(r#""text":"two""#))
+    assert(data.contains(r#""text":"three""#))
+    assert(data.contains(r#""text":"four""#))
+}
+
+test "visible text trims leading Unicode whitespace while preserving internal spaces" {
+    let source = "﻿<!doctype html><main> A B</main>"
+    let data = run(source, r#"{"url":"https://example.org","text":true}"#)
+    assert(data.contains("A B"))
+    assert(data.contains("\"length\":3"))
+}
+
+test "Markdown selectors inherit, exclude whole branches and leave other fields intact" {
+    let html = "<nav>N</nav><main>A<div class=ad>B<span>C</span></div>D</main><footer>E</footer>"
+    let data = run(html,r#"{"url":"https://example.org","markdown":true,"markdownInclude":"main, .ad span","markdownExclude":".ad","select":{"nav":"nav"}}"#)
+    assert(data.contains(r#""markdown":"AD""#))
+    assert(data.contains(r#""text":"N""#))
+    assert(run(html,r#"{"url":"https://example.org","markdown":true,"markdownInclude":"article"}"#) == r#"{"markdown":""}"#)
+    assert(run(html,r#"{"url":"https://example.org","markdown":true,"markdownExclude":"a:hover"}"#) == "false")
+}
+
+test "excludeLayout drops page navigation and keeps article headers" {
+    let src = "<nav>Menu</nav><article><header>Byline</header></article><footer>Footer</footer>"
+    let data = run(src,r#"{"url":"https://example.org","markdown":true,"contentOnly":true,"excludeLayout":true}"#)
+    assert(data == r#"{"markdown":"Byline"}"#)
+}
+
+test "attribute lookup preserves order and the first value across the index threshold" {
+    for n in 10..15 {
+        let start = "<a href='/first'"
+        for i in 1..n { start.push(" data-x$i='$i'") }
+        let src = "$start HREF='/second' title='T'>ok</a>"
+        let ast = parse_ast(src,"https://site.test/") ?? fail std.NotFound {}
+        assert(ast.nodes[0].attributes.len() == n+1)
+        assert(ast.nodes[0].attributes[0].value == "/first")
+        assert(ast.nodes[0].attributes[n].value == "T")
+        let opts = Options {url:ast.url.clone(),markdown:true,links:true}
+        let result = execute(src,opts)
+        assert(result.contains("[ok](https://site.test/first)") && !result.contains("/second"))
+        assert(result == extract_ast(ast,opts))
+    }
+}
+
+test "typed sibling counts follow their parent through nested equal names" {
+    let opts = Options {url:"https://site.test/",markdown:true,markdown_include:"b:nth-of-type(2)"}
+    let src = "<b>X</b><div><i></i><b>A</b><b>B</b></div><b>C</b><div><b>D</b></div>"
+    let ast = parse_ast(src,opts.url) ?? fail std.NotFound {}
+    assert(rendered(src,opts)? == "**B****C**")
+    assert(extract_ast(ast,opts) == execute(src,opts))
+}

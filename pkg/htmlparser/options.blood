@@ -1,0 +1,87 @@
+namespace htmlparser;
+
+// The Wasm API never needs field-by-field error payloads. Read each key
+// just once, using Blood's JSON primitives for numbers, strings, depth and
+// nested objects. The bitmap rejects duplicate known keys without a map.
+@inline(never)
+priv fn read_option<T: std.Json>(input: [u8], mut at: u64, mut seen: u64, slot: u64) -> Option<T> {
+    let bit = 1u64 << slot
+    if (seen & bit) != 0 { return .None }
+    seen = seen | bit
+    let value: T = std.Json.from_json_at(input,mut at,1) catch { std.json.Bad { .. } => return .None }
+    .Some(value)
+}
+
+pub fn decode_options(input: [u8]) -> Option<Options> {
+    let opts = Options {url:""}
+    let seen: u64 = 0
+    let at = std.json.skip_ws(input,0)
+    if !consume(input,mut at,"{") { return .None }
+    while true {
+        let key = std.json.get_str(input,mut at) ?? return .None
+        at = std.json.skip_ws(input,at)
+        if !consume(input,mut at,":") { return .None }
+        match key {
+            "url" => opts.url = read_option<str>(input,mut at,mut seen,0) ?? return .None
+            "ast" => opts.ast = read_option<bool>(input,mut at,mut seen,1) ?? return .None
+            "implicitTbody" => opts.implicit_tbody = read_option<bool>(input,mut at,mut seen,2) ?? return .None
+            "repairHtml" => opts.repair_html = read_option<bool>(input,mut at,mut seen,3) ?? return .None
+            "fragmentHtml" => opts.fragment_html = read_option<bool>(input,mut at,mut seen,4) ?? return .None
+            "diagnostics" => opts.diagnostics = read_option<bool>(input,mut at,mut seen,5) ?? return .None
+            "detailedDiagnostics" => opts.detailed_diagnostics = read_option<bool>(input,mut at,mut seen,6) ?? return .None
+            "sourceLocations" => opts.source_locations = read_option<bool>(input,mut at,mut seen,7) ?? return .None
+            "markdownInclude" => opts.markdown_include = read_option<str>(input,mut at,mut seen,8) ?? return .None
+            "markdownExclude" => opts.markdown_exclude = read_option<str>(input,mut at,mut seen,9) ?? return .None
+            "contentOnly" => opts.content_only = read_option<bool>(input,mut at,mut seen,10) ?? return .None
+            "keepHidden" => opts.keep_hidden = read_option<bool>(input,mut at,mut seen,11) ?? return .None
+            "excludeLayout" => opts.exclude_layout = read_option<bool>(input,mut at,mut seen,12) ?? return .None
+            "markdownMaxLength" => opts.markdown_max_length = read_option<u64>(input,mut at,mut seen,13) ?? return .None
+            "selectorStats" => opts.selector_stats = read_option<bool>(input,mut at,mut seen,14) ?? return .None
+            "selectLimit" => opts.select_limit = read_option<u64>(input,mut at,mut seen,15) ?? return .None
+            "templateOnly" => opts.template_only = read_option<bool>(input,mut at,mut seen,16) ?? return .None
+            "selectorHidden" => opts.selector_hidden = read_option<Map<str,str>>(input,mut at,mut seen,17) ?? return .None
+            "markup" => opts.markup = read_option<bool>(input,mut at,mut seen,18) ?? return .None
+            "remove" => opts.remove = read_option<Remove>(input,mut at,mut seen,19) ?? return .None
+            "transforms" => opts.transforms = read_option<Vec<TransformRule>>(input,mut at,mut seen,20) ?? return .None
+            "rules" => opts.rules = read_option<Map<str,std.json.Value>>(input,mut at,mut seen,21) ?? return .None
+            "operation" => opts.operation = read_option<str>(input,mut at,mut seen,22) ?? return .None
+            "origin" => opts.origin = read_option<str>(input,mut at,mut seen,23) ?? return .None
+            "markdown" => opts.markdown = read_option<bool>(input,mut at,mut seen,24) ?? return .None
+            "mainOnly" => opts.main_only = read_option<bool>(input,mut at,mut seen,25) ?? return .None
+            "encoding" => opts.encoding = read_option<str>(input,mut at,mut seen,26) ?? return .None
+            "contentType" => opts.content_type = read_option<str>(input,mut at,mut seen,27) ?? return .None
+            "bytes" => opts.bytes = read_option<bool>(input,mut at,mut seen,28) ?? return .None
+            "attributes" => opts.attributes = read_option<Map<str,str>>(input,mut at,mut seen,29) ?? return .None
+            "resolved" => opts.resolved = read_option<str>(input,mut at,mut seen,30) ?? return .None
+            "links" => opts.links = read_option<bool>(input,mut at,mut seen,31) ?? return .None
+            "kinds" => opts.kinds = read_option<Option<Vec<str>>>(input,mut at,mut seen,32) ?? return .None
+            "downloads" => opts.downloads = read_option<bool>(input,mut at,mut seen,33) ?? return .None
+            "images" => opts.images = read_option<bool>(input,mut at,mut seen,34) ?? return .None
+            "resources" => opts.resources = read_option<bool>(input,mut at,mut seen,35) ?? return .None
+            "headings" => opts.headings = read_option<bool>(input,mut at,mut seen,36) ?? return .None
+            "meta" => opts.meta = read_option<bool>(input,mut at,mut seen,37) ?? return .None
+            "styles" => opts.styles = read_option<bool>(input,mut at,mut seen,38) ?? return .None
+            "ids" => opts.ids = read_option<bool>(input,mut at,mut seen,39) ?? return .None
+            "classPrefixes" => opts.class_prefixes = read_option<Option<Vec<str>>>(input,mut at,mut seen,40) ?? return .None
+            "text" => opts.text = read_option<bool>(input,mut at,mut seen,41) ?? return .None
+            "maxLength" => opts.max_length = read_option<u64>(input,mut at,mut seen,42) ?? return .None
+            "positions" => opts.positions = read_option<bool>(input,mut at,mut seen,43) ?? return .None
+            "hidden" => opts.hidden = read_option<bool>(input,mut at,mut seen,44) ?? return .None
+            "inlineCode" => opts.inline_code = read_option<bool>(input,mut at,mut seen,45) ?? return .None
+            "hydration" => opts.hydration = read_option<bool>(input,mut at,mut seen,46) ?? return .None
+            "structuredData" => opts.structured_data = read_option<bool>(input,mut at,mut seen,47) ?? return .None
+            "head" => opts.head = read_option<bool>(input,mut at,mut seen,48) ?? return .None
+            "forms" => opts.forms = read_option<bool>(input,mut at,mut seen,49) ?? return .None
+            "context" => opts.context = read_option<str>(input,mut at,mut seen,50) ?? return .None
+            "select" => opts.select = read_option<Option<Map<str, str>>>(input,mut at,mut seen,51) ?? return .None
+            "inspect" => opts.inspect = read_option<bool>(input,mut at,mut seen,52) ?? return .None
+            "decisions" => opts.decisions = read_option<Vec<bool>>(input,mut at,mut seen,53) ?? return .None
+            _ => std.json.skip_value_at(input,mut at,1) ?? return .None
+        }
+        at = std.json.skip_ws(input,at)
+        if consume(input,mut at,"}") { break }
+        if !consume(input,mut at,",") { return .None }
+    }
+    if (seen & 1) == 0 || std.json.skip_ws(input,at) != input.len() { return .None }
+    .Some(opts)
+}

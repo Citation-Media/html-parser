@@ -1,0 +1,146 @@
+namespace transport;
+
+// Asyncify suspends only the call paths reaching pause. The linker replaces
+// this marker with a local Wasm yield, so the module has zero host imports.
+// state = [stack pointer, stack end, bytes read, bytes available].
+pub extern service Channel {
+    fn pause(@ptr mut state: [u32], @ptr mut bytes: [u8]) -> u32 = "blood_yield";
+}
+
+priv fn send(mut state: [u32], mut io: [u8], data: str) needs { Channel } {
+    let at: u64 = 0
+    let bytes: [u8] = data
+    while at < data.len() {
+        let n = std.slice.copy_bytes(mut io,bytes[at..bytes.len()])
+        state[3] = n.to_u32()
+        let _ = Channel.pause(mut state,mut io)
+        at += n
+    }
+}
+
+priv fn token_name(kind: u32) -> str {
+    if kind == htmltokens.OPEN { return "open" }
+    if kind == htmltokens.CLOSE { return "close" }
+    if kind == htmltokens.EMPTY { return "empty" }
+    if kind == htmltokens.DECL { return "declaration" }
+    if kind == htmltokens.TEXT || kind == htmltokens.CDATA { return "text" }
+    "incomplete"
+}
+
+// Putting end after raw lets a long text node start transmitting before
+// its final delimiter arrives. No continuation events leak to callers.
+priv fn tokens(opts: htmlparser.Options, mut state: [u32], mut io: [u8]) -> i32 needs { Channel } {
+    let decoder = htmlparser.Decoder {}
+    let f = htmltokens.Feed {}
+    let out = "["
+    let text = false
+    let pos: u64 = 0
+    while true {
+        state[3] = 0
+        let n = Channel.pause(mut state,mut io).to_u64()
+        if n > io.len() { return -1 }
+        let piece = decoder.decode(io[0..n],opts,n == 0)
+        f.push(piece,n == 0)
+        while f.next() is .Some(t) {
+            if text && t.kind != htmltokens.TEXT && t.kind != htmltokens.CDATA {
+                out.push("\",\"end\":$pos}")
+                text = false
+            }
+            if !text {
+                if pos > 0 { out.push(",") }
+                let name = token_name(t.kind)
+                out.push("{\"type\":\"$name\",\"start\":$pos,\"raw\":\"")
+            }
+            let at = f.begin
+            while at < t.after {
+                let end = f.src.floor_char_boundary(std.num.min(at+8192,t.after))
+                let raw = f.src[at..end]
+                if std.json.find_escape(raw,0) == raw.len() {
+                    out.push(raw)
+                } else {
+                    let q = std.json.encode(raw.clone())
+                    out.push(q[1..q.len()-1])
+                }
+                at = end
+                if out.len() >= 32768 { send(mut state,mut io,out); out = "" }
+            }
+            pos = f.base+t.after
+            text = t.kind == htmltokens.TEXT || t.kind == htmltokens.CDATA
+            if !text { out.push("\",\"end\":$pos}") }
+        }
+        if f.failed { return -2 }
+        if n == 0 { break }
+        if !out.is_empty() { send(mut state,mut io,out); out = "" }
+    }
+    if text { out.push("\",\"end\":$pos}") }
+    out.push("]")
+    send(mut state,mut io,out)
+    1
+}
+
+priv fn transform(opts: htmlparser.Options, mut state: [u32], mut io: [u8]) -> i32 needs { Channel } {
+    let decoder = htmlparser.Decoder {}
+    let w = htmlparser.transformer(opts.transforms) catch {
+        htmlparser.InvalidSelector { .. } => return -4
+        htmlparser.InvalidTransform { .. } => return -5
+    }
+    while true {
+        state[3] = 0
+        let n = Channel.pause(mut state,mut io).to_u64()
+        if n > io.len() { return -1 }
+        let piece = decoder.decode(io[0..n],opts,n == 0)
+        w.push(piece,n == 0)
+        while w.next() is .Some(chunk) { send(mut state,mut io,chunk) }
+        if w.status != 0 { return w.status }
+        if n == 0 { break }
+    }
+    1
+}
+
+@export("pump")
+pub fn pump(config: [u8], mut state: [u32], mut io: [u8]) -> i32 needs { Channel } {
+    if state.len() != 4 || io.is_empty() { return -1 }
+    let opts = htmlparser.decode_options(config) ?? return -1
+    if opts.operation == "tokens" { return tokens(opts,mut state,mut io) }
+    if opts.operation == "transform" { return transform(opts,mut state,mut io) }
+    let raw_markdown = opts.operation == "markdownStream"
+    let parser = htmlparser.stream(opts)
+    let decoder = htmlparser.Decoder {}
+    if parser.status != 0 { return parser.status }
+    let early = parser.text_only()
+    let prefix = true
+    while true {
+        state[3] = 0
+        let n = Channel.pause(mut state,mut io).to_u64()
+        if n > io.len() { return -1 }
+        // All active projections share the input encoding. The fallback
+        // differs only by its selector and can disappear after a match.
+        let piece = decoder.decode(io[0..n],parser.views[0].options,n == 0)
+        parser.push(piece,n == 0)
+        if parser.status != 0 { return parser.status }
+        if parser.early_markdown {
+            let part = parser.take_markdown()
+            if raw_markdown { send(mut state,mut io,part) }
+            else if n == 0 || !part.is_empty() {
+                let out = if prefix { "{\"markdown\":\"" } else { "" }
+                prefix = false
+                if std.json.find_escape(part,0) == part.len() { out.push(part) }
+                else {
+                    let quoted = std.json.encode(part)
+                    out.push(quoted[1..quoted.len()-1])
+                }
+                if n == 0 { out.push("\"}") }
+                send(mut state,mut io,out)
+            }
+        } else if early {
+            let out = parser.take_text()
+            if prefix {
+                prefix = false
+                send(mut state,mut io,"{\"text\":{\"content\":\"$out")
+            } else { send(mut state,mut io,out) }
+        }
+        if n == 0 { break }
+    }
+    while parser.next() is .Some(chunk) { send(mut state,mut io,chunk) }
+    1
+}
