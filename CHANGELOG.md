@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 (2026-12-28)
+
+- Fixed SVG and MathML boundaries in the native Blood walker. Both `htmlwalk.Walker {}` and `htmlwalk.ranges(source)` now emit implicit closes when HTML leaves foreign content. Consumers that hide graphics can keep the following paragraphs visible. The events preserve source offsets and depths.
+- HTML inside integration points such as SVG `foreignObject` stays embedded and follows HTML self-closing rules. Character references in foreign `script` and `style` text are decoded. The web parser's structural recovery settings are unchanged.
+
 ## 0.10.0 (2026-12-28)
 
 ### Migration from 0.9

@@ -59,5 +59,18 @@ test "the small packages work alongside the parser" {
     let first = walker.next() ?? fail std.NotFound {}
     assert(first.tag == "p")
 }
+
+test "range walkers report implicit SVG closes before the next paragraph" {
+    let walker = htmlwalk.ranges("<svg><g><p>Keep.</p>")
+    let tags = ""
+    while walker.next() is .Some(e) {
+        if e.implicit && e.kind == "close" {
+            assert(e.start_byte == 8 && e.end_byte == 8)
+            tags.push(e.tag)
+        }
+        if e.tag == "p" { assert(e.depth == 0) }
+    }
+    assert(!walker.failed && tags == "gsvg")
+}
 BLOOD
 blood test --frozen

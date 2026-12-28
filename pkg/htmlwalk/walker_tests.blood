@@ -23,6 +23,7 @@ priv fn check_events(src: str, out: Vec<Event>, expected: Vec<Event>) {
         let a = out[i]
         let b = expected[i]
         assert(a.start_byte == at && a.raw == src[at..a.end_byte])
+        assert(a.start_byte == b.start_byte && a.end_byte == b.end_byte)
         assert(a.kind == b.kind && a.tag == b.tag && a.value == b.value)
         assert(a.name_start == b.name_start && a.name_end == b.name_end)
         assert(a.depth == b.depth && a.implicit == b.implicit && a.unmatched == b.unmatched)
@@ -82,12 +83,78 @@ test "raw text and character references survive single-character chunks" {
 
 priv fn tree(src: str) -> str {
     let s = ""
-    for e in events(src,src.len()/2) {
+    for e in events(src,src.floor_char_boundary(src.len()/2)) {
         if e.implicit { s.push("*") }
         if e.kind == "close" { s.push("/") }
         s.push("${e.tag}${e.depth} ")
     }
     s
+}
+
+test "foreign breakouts close at the HTML boundary by default" {
+    let svg = "<svg><path/><p>Keep.</p><p>Correct?</p>"
+    assert(tree(svg) == "svg0 path1 */path1 */svg0 p0 1 /p0 p0 1 /p0 ")
+    let math = "<math><mi>A</mi><div>Now</div>Next"
+    assert(tree(math) == "math0 mi1 2 /mi1 */math0 div0 1 /div0 0 ")
+    assert(tree("<svg><foreignObject><p>Drawing</p></foreignObject></svg>") ==
+        "svg0 foreignobject1 p2 3 /p2 /foreignobject1 /svg0 ")
+    assert(tree("<p>A<svg><g><div>B</div>") == "p0 1 svg1 g2 */g2 */svg1 */p0 div0 1 /div0 ")
+}
+
+test "foreign integration points keep HTML children inside their parent" {
+    assert(tree("<p><svg><foreignObject><p/>Y</p></foreignObject></svg>Z") ==
+        "p0 svg1 foreignobject2 p3 4 /p3 /foreignobject2 /svg1 1 */p0 ")
+    assert(tree("<svg><foreignObject><svg><g><p>X</p></foreignObject></svg>") ==
+        "svg0 foreignobject1 svg2 g3 */g3 */svg2 p2 3 /p2 /foreignobject1 /svg0 ")
+    assert(tree("<math><mtext><mglyph><p>Inner</p></mtext></math>") ==
+        "math0 mtext1 mglyph2 */mglyph2 p2 3 /p2 /mtext1 /math0 ")
+    for mime in ["Text/HTML","application/xhtml+xml","Text&#47;HTML"] {
+        assert(tree("<math><annotation-xml encoding='$mime'><p/>X</p></annotation-xml></math>") ==
+            "math0 annotation-xml1 p2 3 /p2 /annotation-xml1 /math0 ")
+    }
+    assert(tree("<svg><input><p/>Text</p>") == "svg0 input1 */input1 */svg0 p0 1 /p0 ")
+}
+
+test "only HTML script and style keep raw character references" {
+    for tag in ["script","style"] {
+        let src = "<svg><$tag>&amp;</$tag><foreignObject><$tag>&amp;</$tag></foreignObject></svg>"
+        let out = events(src,15)
+        assert(out[2].value == "&" && out[6].value == "&amp;")
+        assert(check_ranges(src)? == out.len())
+    }
+}
+
+test "foreign end tags respect integration boundaries and retain unmatched ranges" {
+    assert(tree("<p><svg><g></p>After") == "p0 svg1 g2 */g2 */svg1 /p0 0 ")
+    let nested = events("<p><svg><foreignObject><svg></p>Y</foreignObject></svg>Z",29)
+    assert(nested[4].implicit && nested[4].tag == "svg" && nested[4].depth == 3)
+    assert(nested[5].unmatched && nested[5].raw == "</p>" && nested[6].depth == 3)
+    assert(nested[9].value == "Z" && nested[9].depth == 1)
+    let br = events("<math><mrow></br>Next",13)
+    assert(br[2].implicit && br[3].implicit && br[4].unmatched && br[4].raw == "</br>")
+    assert(br[5].value == "Next" && br[5].depth == 0)
+}
+
+test "foreign boundaries preserve absolute offsets across pushes and ranges" {
+    let src = "<svg><g>🦊<font/><font COLOR>abcd</font></svg><textarea><b>&amp;</textarea>"
+    let expected = events(src,0)
+    let at = src.find("<font COLOR>") ?? fail std.NotFound {}
+    assert(expected[5].tag == "g" && expected[6].tag == "svg" && expected[7].depth == 0)
+    for i in 5..7 {
+        let e = expected[i]
+        assert(e.kind == "close" && e.implicit && e.start_byte == at && e.end_byte == at)
+        assert(e.depth == 6-i && e.name_start == 0 && e.name_end == 0)
+    }
+    assert(expected[10].unmatched && expected[12].value == "<b>&")
+    for input in [src.clone(),"<svg><path/><p>Keep.</p><p>Correct?</p>",
+                  "<math><mi>A</mi><div>Now</div>Next","<svg><foreignObject><p>Drawing</p></foreignObject></svg>",
+                  "<svg><foreignObject><svg><g><p>X</p></foreignObject><g><![CDATA[<a>&amp;]]></g></svg>"] {
+        let all = events(input,0)
+        for i in 0..=input.len() {
+            if input.is_char_boundary(i) { check_events(input,events(input,i),all) }
+        }
+        assert(check_ranges(input)? == all.len())
+    }
 }
 
 test "implied table bodies stay scoped to the nearest table and close before new sections" {
@@ -151,8 +218,7 @@ test "deep repeated tags and unmatched closes restore the previous open name" {
     assert(protected[2].unmatched && !protected[4].unmatched)
 }
 
-test "range profile skips raw copies and attributes but retains decoded text and structural events" {
-    let source = "<!--α--><table><tr><td CLASS='x&amp;y'>🦊&amp;B</table><script>x&amp;</script></i><a"
+priv fn check_ranges(source: str) -> u64 fails { std.NotFound } {
     let spans = ranges(source.clone())
     let full = Walker {}
     full.push(source,true)
@@ -172,7 +238,13 @@ test "range profile skips raw copies and attributes but retains decoded text and
         }
         count += 1
     }
-    assert(count > 10 && spans.next().is_none() && !spans.failed && !full.failed)
+    assert(spans.next().is_none() && !spans.failed && !full.failed)
+    count
+}
+
+test "range profile skips raw copies and attributes but retains decoded text and structural events" {
+    let source = "<!--α--><table><tr><td CLASS='x&amp;y'>🦊&amp;B</table><script>x&amp;</script></i><a"
+    assert(check_ranges(source)? > 10)
 }
 
 test "range text stays whole and streaming keeps CRLF together at 64 KiB" {

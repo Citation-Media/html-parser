@@ -2,7 +2,7 @@
 
 `htmlwalk` exposes a native Blood traversal of a document or fragment. It uses [htmltokens](../htmltokens/README.md) for scanning and Blood's `html` package for entity decoding. There is no DOM, host capability, URL handling, content filter or selector dependency.
 
-From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.10.0 --name htmlwalk --path pkg/htmlwalk`. Commit the generated `package.lock`. For a local workspace add this directory and `pkg/htmltokens` to its members and add `Dep { name: "htmlwalk" }` to the consumer.
+From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmlwalk --path pkg/htmlwalk`. Commit the generated `package.lock`. For a local workspace add this directory and `pkg/htmltokens` to its members and add `Dep { name: "htmlwalk" }` to the consumer.
 
 ## Reading events
 
@@ -38,18 +38,26 @@ Check `w.failed` after every drain, including the final one. Discard partial res
 | `start_byte`, `end_byte`, `raw` | Absolute, half-open UTF-8 source range and exact source slice, including delimiters. Concatenate the raw fields of a successful walk to recover the input. |
 | `tag`, `name_start`, `name_end` | ASCII-lowercase tag and absolute range of its original spelling on explicit opens and closes. Name offsets are zero for synthetic events and non-tags. |
 | `attributes` | Ordered opening attributes including duplicates. Each has a lowercase `key`, entity-decoded `value`, and undecoded `raw` value without quotes. Bare attributes have empty values. The enclosing event retains exact spelling and quoting. |
-| `value` | Text with character references decoded, except literal raw text such as script and style. Whitespace, including the first newline in a preformatted element, is preserved. Empty for other event kinds. |
+| `value` | Text with character references decoded, except CDATA and raw HTML text such as script and style. Whitespace, including the first newline in a preformatted element, is preserved. Empty for other event kinds. |
 | `depth` | Number of parent elements. An opening tag and its matching close have equal depth. Top-level elements have depth zero. |
 | `implicit` | A synthetic event with empty raw content and a zero-width source range at the insertion point. |
 | `unmatched` | An explicit closing tag without a corresponding open element in scope. It retains its raw range and does not pop the stack. |
 
 For a tree consumer, push every open, pop every close except unmatched closes, and attach remaining events at the current depth. Void elements immediately emit an implicit close. A trailing slash on a nonvoid HTML opening tag leaves the element open. Self-closing SVG and MathML descendants are recognized. A row directly inside a table opens an implicit `tbody`, which closes before the next section or at the table end. Elements still open at EOF close implicitly in reverse order.
 
-The walker handles common omitted paragraph, list, option, heading and table ends, misnested closes and template boundaries. It preserves source order. Full browser tree construction, foster parenting, formatting-element reconstruction and foreign-content integration points are outside its scope.
+The walker handles common omitted paragraph, list, option, heading and table ends, misnested closes and template boundaries. It preserves source order. Full browser tree construction, foster parenting and formatting-element reconstruction are outside its scope.
 
 Text events span chunk boundaries until markup or EOF. Very long runs are split into blocks of at most 64 KiB at scalar boundaries, keeping ordinary named and numeric references together. A single numeric reference longer than a block can be split. For a lower-level view with lexical ranges and no implied nodes, use `htmltokens.Feed`.
 
 Run `blood test -k htmlwalk` from the workspace to exercise split positions, raw text, explicit and implied closes, nested tables, malformed tags and limits.
+
+## SVG and MathML boundaries
+
+The same rules apply automatically to `htmlwalk.Walker {}` for chunks and `htmlwalk.ranges(source)` for a complete input.
+
+When an HTML tag exits unclosed SVG or MathML, the walker emits one implicit close per open foreign element, innermost first. Each close has the depth of its opening tag and a zero-width range at the first byte of the triggering tag. The original tag follows. A later unmatched end tag keeps its source range. A stray `</p>` or `</br>` can trigger these closes without generating a missing opening tag.
+
+For example, `<svg><path/><p>Keep.</p>` closes the path at byte 12 and the SVG at the same byte before opening a top-level paragraph. Inside `<svg><foreignObject><p>Drawing</p></foreignObject></svg>` the paragraph remains at depth two. Integration points also include SVG `desc` and `title`, MathML text elements and HTML-encoded `annotation-xml`. HTML children there use HTML rules for self-closing slashes.
 
 ## Integrating a mail parser
 

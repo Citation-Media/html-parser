@@ -4,10 +4,10 @@ The native parser works without Node, npm, Wasm, FFI permissions or host callbac
 
 ## Install from Git
 
-Run the command inside the consuming package once tag `v0.10.0` is available.
+Run the command inside the consuming package.
 
 ```sh
-blood pkg add github:Citation-Media/html-parser@v0.10.0 --name htmlparser --path pkg/htmlparser
+blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmlparser --path pkg/htmlparser
 blood check --frozen
 ```
 
@@ -16,15 +16,21 @@ Keep the generated `package.lock` with the consumer. Use the package path becaus
 | Package | Use | Dependencies |
 | --- | --- | --- |
 | `pkg/htmlparser` | Extraction, Markdown, cleaning, typed AST, replay and streaming | `htmltokens` and Blood `html` |
-| [`pkg/htmlwalk`](https://github.com/Citation-Media/html-parser/tree/v0.10.0/pkg/htmlwalk) | A consumer-owned stack of HTML elements, events and ranges | `htmltokens` and Blood `html` |
-| [`pkg/htmltokens`](https://github.com/Citation-Media/html-parser/tree/v0.10.0/pkg/htmltokens) | Tokenize UTF-8 fragments and inspect source ranges | None |
+| [`pkg/htmlwalk`](https://github.com/Citation-Media/html-parser/tree/v0.10.1/pkg/htmlwalk) | A consumer-owned stack of HTML elements, events and ranges | `htmltokens` and Blood `html` |
+| [`pkg/htmltokens`](https://github.com/Citation-Media/html-parser/tree/v0.10.1/pkg/htmltokens) | Tokenize UTF-8 fragments and inspect source ranges | None |
 
 Only add a smaller package directly if you use its API.
 
 ```sh
-blood pkg add github:Citation-Media/html-parser@v0.10.0 --name htmlwalk --path pkg/htmlwalk
-blood pkg add github:Citation-Media/html-parser@v0.10.0 --name htmltokens --path pkg/htmltokens
+blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmlwalk --path pkg/htmlwalk
+blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmltokens --path pkg/htmltokens
 ```
+
+## Walking SVG and MathML
+
+Both `htmlwalk.ranges(source)` and the incremental `htmlwalk.Walker {}` track SVG and MathML boundaries automatically. The walker reports implicit closes at the first byte of the HTML tag that triggered them. Each close has the same depth as its opening tag.
+
+If a mail renderer hides SVG or MathML, pop its visibility frame on each matched close, including implicit events. In `<svg><path/><p>Keep.</p>`, the SVG closes at the start of `<p>` and the paragraph is visible again. HTML inside `<foreignObject>` stays inside the SVG. Use `htmltokens.Feed` for lexical events without implied closes.
 
 ## Custom rules and editing
 
