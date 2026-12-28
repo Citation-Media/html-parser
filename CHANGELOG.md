@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Building the package and using the native Blood packages now requires Blood 0.0.26. The JavaScript API, the AST format and the zero-import Wasm module are unchanged.
+- Windows-1252 and Latin-1 pages decode faster. Runs of ASCII are copied whole instead of one character at a time.
+- Unquoted attribute values are scanned with SIMD up to the end of the input.
+
 ## 0.10.1 (2026-12-28)
 
 - Fixed SVG and MathML boundaries in the native Blood walker. Both `htmlwalk.Walker {}` and `htmlwalk.ranges(source)` now emit implicit closes when HTML leaves foreign content. Consumers that hide graphics can keep the following paragraphs visible. The events preserve source offsets and depths.

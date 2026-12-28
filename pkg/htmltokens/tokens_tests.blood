@@ -200,3 +200,18 @@ test "the first real delimiter survives short and long runs in every SIMD lane" 
         run.push("x")
     }
 }
+
+test "an unquoted value of any length ends at a delimiter or the input" {
+    let value = ""
+    for _ in 0..40 {
+        value.push("a")
+        for tail in [""," ",">","\t","/"] {
+            let src = "k=$value$tail"
+            let a = read_attr(src,0)
+            let extra = if tail == "/" { 1u64 } else { 0u64 }
+            assert(a.first == 2 && a.last == 2+value.len()+extra && a.after == a.last)
+        }
+        let control = "k=$value\u{1}b>"
+        assert(read_attr(control,0).last == control.len()-1)
+    }
+}

@@ -1,6 +1,6 @@
 # Native Blood packages
 
-The native parser works without Node, npm, Wasm, FFI permissions or host callbacks. Use Blood 0.0.25, the version pinned in this workspace. The compiler's own `html` package supplies character references, attribute checks and escaping. This repository implements the tokenizer, tree construction, extraction, Markdown and rewrites.
+The native parser works without Node, npm, Wasm, FFI permissions or host callbacks. Use Blood 0.0.26, the version pinned in this workspace. The compiler's own `html` package supplies character references, attribute checks and escaping. This repository implements the tokenizer, tree construction, extraction, Markdown and rewrites.
 
 ## Install from Git
 

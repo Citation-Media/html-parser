@@ -1,0 +1,34 @@
+namespace htmlparser;
+
+test "Windows-1252 maps every byte and keeps ASCII runs around it" {
+    let c1 = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ"
+    let bytes: Vec<u8> = []
+    let expected = ""
+    for i in 0..256 {
+        bytes.push(i.to_u8())
+        if i == 128 { expected.push(c1) }
+        if i < 128 || i >= 160 { expected.push(std.text.from_scalar(i.to_u32())) }
+    }
+    assert(decode_label(bytes.view_of(),"windows-1252") == expected)
+    assert(decode_label(b"\xfcber K\xf6ln","latin1") == "über Köln")
+    assert(decode_label(b"K\xf6\xdf","latin1") == "Köß")
+    assert(decode_label(b"plain","ascii") == "plain" && decode_label(b"","ascii") == "")
+}
+
+test "a decoder carries incomplete characters across every split" {
+    let source = "<meta charset=utf-8>Grüße ☀ 😀"
+    let bytes: [u8] = source
+    let options = Options {url:"",bytes:true,encoding:"utf-8"}
+    for size in 1..9 {
+        let decoder = Decoder {}
+        let out = ""
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at+size,bytes.len())
+            out.push(decoder.decode(bytes[at..end],options,false))
+            at = end
+        }
+        out.push(decoder.decode(b"",options,true))
+        assert(out == source)
+    }
+}

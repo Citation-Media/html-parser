@@ -45,13 +45,11 @@ pub fn Attrs.get_view(a: Attrs, key: str) -> Option<view str> from { a } {
 }
 
 pub fn Attrs.get_cloned(a: Attrs, key: str) -> Option<str> {
-    if a.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
-    .None
+    a.get_view(key).cloned()
 }
 
 priv fn attr(a: Attrs, key: str) -> str {
-    if a.get_view(key) is .Some(v) { return v.to_owned() }
-    ""
+    a.get_view(key).cloned() ?? ""
 }
 
 pub fn Attrs.append(mut a: Attrs, move key: str, move value: str) {
