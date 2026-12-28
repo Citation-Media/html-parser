@@ -1,0 +1,139 @@
+namespace htmlparser;
+
+// Original fragment cases following html5lib tree-construction/adoption01,
+// adoption02, foreign-fragment, svg and math. Check the same projections
+// against the explicitly balanced tree and against one-byte input.
+priv fn compare_tree(input: str, expected: str) fails { std.NotFound } {
+    let opts = Options {url:"https://site.test/",repair_html:true,ast:true,text:true,links:true,markdown:true}
+    let fixed = execute(expected,opts)
+    assert(execute(input,opts) == fixed)
+    repair_stream(input,opts,fixed)
+    let tree = parse_ast(input,opts.url,true) ?? fail std.NotFound {}
+    opts.ast = false
+    let projected = execute(expected,opts)
+    assert(extract_ast(tree,opts) == projected)
+    repair_stream(input,opts,projected)
+}
+
+test "adoption moves a paragraph outside a formatting element and clones its attributes" {
+    compare_tree("<b class=x>lead<p>A</b>B","<b class=x>lead</b><p><b class=x>A</b>B</p>")?
+    compare_tree("<a href=/news>1<p>2</a>3</p>","<a href=/news>1</a><p><a href=/news>2</a>3</p>")?
+}
+
+test "adoption reconstructs inline ancestors around the promoted block" {
+    compare_tree("<b>1<i>2<p>3</b>4","<b>1<i>2</i></b><i><p><b>3</b>4</p></i>")?
+    compare_tree("<strong><span>lead<p>A</strong>B","<strong><span>lead</span></strong><p><strong>A</strong>B</p>")?
+}
+
+test "adoption crosses nested blocks and preserves inline descendants" {
+    compare_tree("<b>A<div>B<section>C</b>D</section>E</div>","<b>A</b><div><b>B</b><section><b>C</b>D</section>E</div>")?
+    compare_tree("<b><p>A<i>B</b>C</i>","<b></b><p><b>A<i>B</i></b><i>C</i></p>")?
+}
+
+test "adoption leaves valid blocks inside anchors and audit input unchanged" {
+    let html = "<a href=/one><div>A</div>B</a>"
+    let opts = Options {url:"https://site.test/",ast:true,links:true,markdown:true}
+    let original = execute(html,opts)
+    opts.repair_html = true
+    assert(execute(html,opts) == original)
+    repair_stream(html,opts,original)
+    let tree = parse_ast("<b><p>A</b>B",opts.url) ?? fail std.NotFound {}
+    assert(tree.nodes[0].end == .Some(3) && tree.nodes[1].end == .Some(3))
+}
+
+test "foreign SVG integration points accept HTML text modes and nonvoid slash" {
+    for tag in ["foreignObject","desc","title"] {
+        let input = "<svg><${tag}><textarea><i>A</i>&amp;</textarea><span/>Z</${tag}></svg>"
+        let ast = parse_ast(input,"https://site.test/",true) ?? fail std.NotFound {}
+        assert(ast.nodes.len() == 6 && ast.nodes[3].value == .Some("<i>A</i>&"))
+        assert(ast.nodes[4].end == .Some(6))
+        compare_tree(input,input.replace("<span/>Z","<span>Z</span>"))?
+    }
+}
+
+test "foreign MathML text points distinguish mglyph and malignmark from HTML" {
+    for tag in ["mi","mn","mo","ms","mtext"] {
+        let input = "<math><${tag}><mglyph/><malignmark/><span/>A</${tag}></math>"
+        let ast = parse_ast(input,"https://site.test/",true) ?? fail std.NotFound {}
+        assert(ast.nodes[2].end == .Some(3) && ast.nodes[3].end == .Some(4) && ast.nodes[4].end == .Some(6))
+        compare_tree(input,input.replace("<span/>A","<span>A</span>"))?
+    }
+}
+
+test "foreign annotation XML honors both HTML encodings and reenters SVG" {
+    for mime in ["Text/HTML","application/xhtml+xml"] {
+        let input = "<math><annotation-xml encoding='${mime}'><textarea><b>ok</b></textarea><svg><g/></svg></annotation-xml></math>"
+        let ast = parse_ast(input,"https://site.test/",true) ?? fail std.NotFound {}
+        assert(ast.nodes[3].value == .Some("<b>ok</b>") && ast.nodes[5].end == .Some(6))
+        compare_tree(input,input)?
+    }
+}
+
+test "foreign breakout is opt-in and returns later text to HTML" {
+    let input = "<svg><g><p>X</p></g></svg>"
+    compare_tree(input,"<svg><g></g></svg><p>X</p>")?
+    let audit = parse_ast(input,"https://site.test/") ?? fail std.NotFound {}
+    assert(audit.nodes[0].end == .Some(4))
+    compare_tree("<math><mrow><font color=red>Y</font>","<math><mrow></mrow></math><font color=red>Y</font>")?
+}
+
+test "foreign CDATA switches off at integration points and resumes after closing them" {
+    let input = "<svg><desc><![CDATA[ignored]]></desc><g><![CDATA[&amp;]]></g></svg>"
+    compare_tree(input,"<svg><desc></desc><g>&amp;amp;</g></svg>")?
+}
+
+test "adoption ends the previous paragraph before deciding on a new one" {
+    compare_tree("<b><p>A<p>B</b>","<b><p>A</p></b><p><b>B</b></p>")?
+    compare_tree("<b><i><p>A</i>B</b>","<b><i></i></b><p><b><i>A</i>B</b></p>")?
+    compare_tree("<b><i><p>A</b>B</i>","<b><i></i></b><i></i><p><i><b>A</b>B</i></p>")?
+    compare_tree("<a><div><style></style><address><a>","<a></a><div><a><style></style></a><address><a></a><a></a></address></div>")?
+}
+
+test "adoption preserves source diagnostics even when the paragraph is promoted" {
+    for repair in [false,true] {
+        let opts = Options {url:"https://site.test/",diagnostics:true,repair_html:repair}
+        let input = "<b><p>A</b>B"
+        let expected = r#"{"diagnostics":[{"code":"misnested-formatting","startByte":9,"endByte":10}]}"#
+        assert(execute(input,opts) == expected)
+        repair_stream(input,opts,expected)
+    }
+}
+
+test "adoption separates fostered anchor text on either side of a stray cell" {
+    repair_table("<table><a>1<td>2</td>3</table>","<a>1</a><a>3</a><table><tbody><tr><td>2</td></tr></tbody></table>")?
+    repair_table("<table>A<td>B</td>C</table>","AC<table><tbody><tr><td>B</td></tr></tbody></table>")?
+}
+
+test "foreign table names do not establish an HTML table at integration points" {
+    for root in ["svg","math"] {
+        let point = if root == "svg" { "title" } else { "mo" }
+        for section in ["thead","tbody","tfoot"] {
+            let outer = "<${root}><${section}><${point}>"
+            compare_tree("${outer}<tbody>",outer)?
+            compare_tree("${outer}</table>",outer)?
+        }
+        let row = "<${root}><tr><td><${point}>"
+        compare_tree("${row}<tr>",row)?
+    }
+}
+
+test "foreign names that happen to be HTML void elements can have children" {
+    compare_tree("<svg><input><path/></input></svg>","<svg><input><path></path></input></svg>")?
+}
+
+test "foreign fragment contexts survive an end tag for the context element" {
+    let url = "https://site.test/"
+    let tree = parse_ast("<g></path>X",url,true,.Svg) ?? fail std.NotFound {}
+    assert(tree.nodes.len() == 2 && tree.nodes[0].end == .Some(2))
+    let point = parse_ast("<frameset><body><html>X",url,true,.SvgPoint) ?? fail std.NotFound {}
+    assert(point.nodes.len() == 1 && point.nodes[0].value == .Some("X"))
+    let math = parse_ast("<mglyph/><malignmark/><mi/>X",url,true,.MathPoint) ?? fail std.NotFound {}
+    assert(math.nodes.len() == 4 && math.nodes[2].end == .Some(4))
+    let svg = parse_ast("<p></p><foo/>X",url,true,.Svg) ?? fail std.NotFound {}
+    assert(svg.nodes.len() == 3 && svg.nodes[1].end == .Some(2))
+}
+
+test "foreign end tags for p and br leave the foreign subtree" {
+    compare_tree("<svg></p><foo>","<svg></svg><p></p><foo>")?
+    compare_tree("<svg></br><foo>","<svg></svg><br><foo>")?
+}

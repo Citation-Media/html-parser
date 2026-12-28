@@ -1,0 +1,61 @@
+namespace htmlparser;
+
+test "direct and replay extraction agree across implied ends and raw text" {
+    let src = "<ul><li>one<li><a href='?a=1&amp;b=2'>two &amp;lt;</a></ul><script>&amp;</script>"
+    let opts = Options { url:"https://example.org/",links:true,markdown:true,text:true,inline_code:true }
+    let ast = parse_ast(src,opts.url) ?? fail std.NotFound {}
+    assert(ast.nodes[1].end == .Some(3))
+    assert(ast.nodes[0].end == .Some(6))
+    assert(extract_ast(ast,opts) == execute(src,opts))
+    let copy = std.json.decode<Ast>(std.json.encode(ast))?
+    assert(extract_ast(copy,opts) == execute(src,opts))
+}
+
+test "replay rejects crossing boundaries and invalid versions" {
+    let ast = parse_ast("<div><b>ok</b></div>x","https://example.org/") ?? fail std.NotFound {}
+    let opts = Options { url:ast.url.clone(),text:true }
+    ast.nodes[1].end = .Some(4)
+    assert(extract_ast(ast,opts) == "null")
+    ast.nodes[1].end = .Some(3)
+    ast.version = 2
+    assert(extract_ast(ast,opts) == "null")
+}
+
+test "deeply nested typed trees reuse the stack without JSON recursion" {
+    let src = ""
+    for _ in 0..10000 { src.push("<div>") }
+    src.push("hello")
+    let ast = parse_ast(src,"https://example.org/") ?? fail std.NotFound {}
+    assert(ast.nodes[0].end == .Some(10001))
+    assert(extract_ast(ast,Options { url:ast.url.clone(),text:true }).contains("hello"))
+}
+
+test "canonical JSON projection decodes directly and checks nesting" {
+    let html = "<main><p title='a &quot; Ü'>💌 &amp; text</p><p><a href='relative'>X</a></p></main>"
+    let opts = Options {url:"https://site.test/",links:true,markdown:true,text:true}
+    let ast = parse_ast(html,opts.url) ?? fail std.NotFound {}
+    let raw = std.json.encode(ast)
+    assert(project_json(raw,opts) == .Some(extract_ast(ast,opts)))
+    assert(project_json("$raw!",opts).is_none())
+    ast.nodes[1].end = .Some(100)
+    assert(project_json(std.json.encode(ast),opts).is_none())
+}
+
+test "stored trees validate unused text and preserve explicitly requested raw payloads" {
+    let opts = Options {url:"https://site.test/",markdown:true}
+    let src = "<p>A</p><script>window.json = {\"text\":\"München & 東京 \\\"💌\"}\n</script><p>B</p>"
+    let ast = parse_ast(src,opts.url) ?? fail std.NotFound {}
+    let raw = std.json.encode(ast)
+    assert(project_json(raw,opts) == .Some(execute(src,opts)))
+    let capture = Options {url:opts.url.clone(),markdown:true,inline_code:true}
+    assert(project_json(raw,capture) == .Some(execute(src,capture)))
+    let key = "\"value\":\"window.json"
+    assert(raw.contains(key))
+    assert(project_json(raw.replace(key,"\"value\":\"\\qwindow.json"),opts).is_none())
+    assert(project_json(raw.replace(key,"\"value\":\"\nwindow.json"),opts).is_none())
+    let script = parse_ast("<script>unused</script>",opts.url) ?? fail std.NotFound {}
+    let stored = std.json.encode(script)
+    for invalid in ["null","1","false","{}","[]","\"unterminated"] {
+        assert(project_json(stored.replace("\"unused\"",invalid),opts).is_none())
+    }
+}

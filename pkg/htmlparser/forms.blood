@@ -1,0 +1,81 @@
+namespace htmlparser;
+
+priv fn button(mut form: Form, value: str) {
+    let label = limit(clean(value),200)
+    if !label.is_empty() { form.buttons.push(label) }
+}
+
+priv fn open_form(mut p: Page, opts: Options, mut f: Frame, mut stack: Vec<Frame>) {
+    let tag = f.tag
+    let a = f.attrs
+    if tag == "form" && !p.active_form && f.scope.collecting && p.forms.len() < 50 {
+        let href = attr(a,"action").trim()
+        let action = if href.is_empty() { p.original.clone() } else { resolve(mut p,href) }
+        let method = lower(attr(a,"method").trim())
+        p.forms.push(Form {
+            action:action, method:if method == "post" || method == "dialog" { method } else { "get" },
+            id:optional(attr(a,"id")), name:optional(attr(a,"name")), hidden:marked(opts,f.scope)
+        })
+        p.active_form = true
+        f.starts_form = true
+        return
+    }
+    if !p.active_form || !f.info.field { return }
+    let i = p.forms.len()-1
+    let kind = if tag == "input" { lower(attr(a,"type").trim()) } else { tag.clone() }
+    if kind.is_empty() { kind = "text" }
+    if one_of(kind," button image reset submit ") {
+        button(mut p.forms[i], a.get_cloned("value").unwrap_or(attr(a,"alt")))
+        return
+    }
+    let j = p.forms[i].fields.len()
+    if j >= 50 { return }
+    let id = attr(a,"id")
+    let label = clean(attr(a,"aria-label"))
+    let placeholder = attr(a,"placeholder")
+    p.forms[i].fields.push(Field {
+        tag:tag.clone(), kind:kind, required:a.contains("required"), id:optional(id),
+        name:optional(attr(a,"name")), autocomplete:optional(attr(a,"autocomplete")),
+        placeholder:if placeholder.is_empty() { .None } else { .Some(clean(placeholder)) },
+        label:if label.is_empty() { p.labels.get_cloned(id) } else { .Some(label) }
+    })
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        if stack[k].tag == "label" {
+            stack[k].fields.push((i,j))
+            break
+        }
+    }
+}
+
+priv fn close_form(mut p: Page, f: Frame) {
+    if f.starts_form { p.active_form = false }
+    if f.tag == "button" && p.active_form {
+        let i = p.forms.len()-1
+        let text = clean(f.text)
+        button(mut p.forms[i],if text.is_empty() { attr(f.attrs,"value") } else { text })
+    }
+    if f.tag == "label" {
+        let text = clean(f.text)
+        if text.is_empty() { return }
+        let target = attr(f.attrs,"for")
+        if !target.is_empty() { p.labels.insert(target,text.clone()) }
+        for pair in f.fields {
+            let (i,j) = pair
+            if p.forms[i].fields[j].label.is_none() {
+                p.forms[i].fields[j].label = .Some(text.clone())
+            }
+        }
+    }
+}
+
+priv fn finish_labels(mut p: Page) {
+    for form in mut p.forms {
+        for field in mut form.fields {
+            if field.label.is_none() && field.id is .Some(id) {
+                field.label = p.labels.get_cloned(id)
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+namespace htmlparser;
+
+// Half-open element ranges in the original preorder forest. Both links are
+// element indices. Text stays in the ranges but does not affect CSS positions.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Annotation {
+    rule: str, start_node: u64, end_node: u64,
+    parent: Option<u64>, previous_sibling: Option<u64>,
+}
+
+@derive(Copy)
+pub struct InvalidAst {}
+@derive(Copy)
+pub struct InvalidSelector {}
+
+// Read the validated tree directly. A virtual root counts top-level siblings
+// without entering the selector stack or becoming a matchable ancestor.
+pub fn annotate_ast(ast: Ast, selectors: Map<str,str>) -> Vec<Annotation> fails { InvalidAst, InvalidSelector } {
+    let n = ast.nodes.len()
+    if ast.version != 1 || n > WORD_LIMIT/4 { fail InvalidAst {} }
+    let rules: Vec<Rule> = []
+    let typed = false
+    for key in selectors.keys_view() {
+        let rule = compile_rule(field(selectors,key),key,.Select) ?? fail InvalidSelector {}
+        typed = typed || rule.typed
+        rules.push(rule)
+    }
+    let result: Vec<Annotation> = []
+    let root = Siblings {}
+    let stack: Vec<Frame> = []
+    let starts: Vec<u64> = []
+    let previous: Option<u64> = .None
+    for i in 0..n {
+        while !stack.is_empty() && stack[stack.len()-1].boundary == i {
+            let _ = stack.pop() ?? fail InvalidAst {}
+            previous = .Some(starts.pop() ?? fail InvalidAst {})
+        }
+        let node = ast.nodes[i]
+        if node.kind == "text" {
+            if node.value.is_none() || node.end.is_some() || !node.tag.is_empty() || !node.attributes.is_empty() {
+                fail InvalidAst {}
+            }
+            continue
+        }
+        if node.kind != "element" || node.value.is_some() || node.tag.is_empty() { fail InvalidAst {} }
+        let end = node.end ?? fail InvalidAst {}
+        let depth = stack.len()
+        let bound = if depth == 0 { n } else { stack[depth-1].boundary }
+        if end <= i || end > bound { fail InvalidAst {} }
+        let name = normalized_name(node.tag.clone())
+        if end != i+1 && void_tag(name) && !htmltokens.in_foreign(parent_space(stack)) { fail InvalidAst {} }
+        let attrs = Attrs { entries:Vec.with_capacity<Attribute>(node.attributes.len()) }
+        for item in node.attributes {
+            let key = normalized_name(item.key.clone())
+            if key.is_empty() || attrs.contains(key) { fail InvalidAst {} }
+            attrs.append(key,item.value.clone())
+        }
+        let frame = Frame { space_kind:frame_space(stack,name,attrs),tag:name,attrs:attrs,scope:Scope {},boundary:end }
+        sibling_position(mut root,mut stack,mut frame,typed)
+        let parent: Option<u64> = if depth == 0 { .None } else { .Some(starts[depth-1]) }
+        for rule in rules {
+            if matches_rule(rule,stack,frame) {
+                result.push(Annotation {
+                    rule:rule.key.clone(),start_node:i,end_node:end,
+                    parent:parent,previous_sibling:previous
+                })
+            }
+        }
+        if end == i+1 { previous = .Some(i) }
+        else {
+            starts.push(i)
+            stack.push(frame)
+            previous = .None
+        }
+    }
+    result
+}
+
+priv fn annotation_json(ast: Ast, selectors: Map<str,str>) -> str {
+    let items = annotate_ast(ast,selectors) catch {
+        InvalidAst { .. } => return "null",
+        InvalidSelector { .. } => return "false"
+    }
+    std.json.encode(items)
+}
+
+priv fn annotate_tree(ast: Ast, opts: Options) -> str {
+    if opts.select is .Some(selectors) { return annotation_json(ast,selectors) }
+    annotation_json(ast,Map.new())
+}

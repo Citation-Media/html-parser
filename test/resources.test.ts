@@ -1,6 +1,9 @@
+import {
+  parseHtml,
+  siteOf,
+  specialProtocol,
+} from "@citation-media/html-parser";
 import { expect, test } from "vitest";
-
-import { parseHtml, siteOf, specialProtocol } from "../src/index.ts";
 
 const url = "https://firma.de/";
 

@@ -1,0 +1,70 @@
+namespace htmlparser;
+
+// Independent lists from the collector before the tag table was shared.
+test "the built-in tag classification covers every policy and rejects similar custom names" {
+    for tag in ["address","area","article","aside","audio","base","blockquote","br","button","caption","center","col","colgroup","dd","details","dialog","dir","div","dl","dt","embed","fieldset","figcaption","figure","footer","form","h1","h2","h3","h4","h5","h6","header","hr","iframe","img","input","keygen","label","legend","li","link","main","menu","meta","nav","noembed","noframes","noscript","object","ol","optgroup","option","p","param","plaintext","pre","script","search","section","select","source","style","summary","svg","table","tbody","td","template","textarea","tfoot","th","thead","title","tr","track","ul","video","wbr","xmp","a","link-foo","article2","h0","h7","custom-element","output","ç","😀","","h1\u{0}x"] {
+        let info = classify(tag)
+        assert(info.block == one_of(tag," address article aside blockquote br button caption dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr img input label legend li main menu nav ol option p pre search section select summary table td textarea th tr ul "))
+        assert(info.heading == one_of(tag," h1 h2 h3 h4 h5 h6 "))
+        assert(info.void_element == one_of(tag," area base br col embed hr img input keygen link meta param source track wbr "))
+        assert(info.raw == one_of(tag," title script style noscript "))
+        assert(info.text_mode == one_of(tag," title script style noscript textarea iframe xmp plaintext noembed noframes "))
+        assert(info.head_element == one_of(tag," title script style noscript base link meta "))
+        assert(info.skip == one_of(tag," title script style noscript svg template "))
+        assert(info.group_end == one_of(tag," dt dd button optgroup thead tbody tfoot caption colgroup "))
+        assert(info.media == one_of(tag," audio embed object source track video "))
+        assert(info.closes_p == one_of(tag," address article aside blockquote center details dialog dir div dl dt dd fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main menu nav ol p pre search section summary table ul "))
+        assert(info.field == one_of(tag," input select textarea "))
+    }
+}
+
+test "caches preserve independent class signals and reset resolved targets when base changes" {
+    let base = std.url.parse("https://a.example/one/")?
+    let p = Page {original:base.text.clone(),site:site_of(base.host),base}
+    update_origin(mut p)
+    for _ in 0..2 {
+        for name in ["ordinary","sticky","modal","swiper","sticky-modal","sticky-carousel","modal-slider","sticky-modal-carousel"] {
+            let got = class_hints(mut p,name)
+            let expected = layout_hints(name,true)
+            assert(got.skip == expected.skip && got.fixed == expected.fixed && got.carousel == expected.carousel)
+        }
+        let here = target(mut p,"page")
+        assert(here.text == "https://a.example/one/page" && here.kind == "internal")
+    }
+    p.base = std.url.parse("https://other.invalid/new/")?
+    update_origin(mut p)
+    for _ in 0..2 {
+        let there = target(mut p,"page")
+        assert(there.text == "https://other.invalid/new/page" && there.kind == "external")
+    }
+}
+
+test "the eight scopes used for implied ends have distinct one-bit flags" {
+    let mask: u8 = 0
+    for tag in ["p","li","a","option","select","tr","td","th"] {
+        let bit = classify(tag).opens
+        assert(bit.popcount() == 1 && (mask & bit) == 0)
+        mask |= bit
+    }
+    assert(mask == 255)
+    for tag in ["", "h3","article","span","x-card","P","tfoot","svg","template","trailing"] {
+        assert(classify(tag).opens == 0)
+    }
+}
+
+test "known tag slots round-trip through the same key and spelling" {
+    let count: u64 = 0
+    for i in 0..TAG_KEYS.len() {
+        let name = known_tag(i)
+        if TAG_KEYS[i] == 0 { assert(name.is_empty()); continue }
+        count += 1
+        assert(!name.is_empty() && tag_key(name) == TAG_KEYS[i] && find_tag(name) == i)
+    }
+    assert(count > 80 && count < TAG_KEYS.len())
+    for name in ["H1","TiTlE","DIV","b1","a-foo","spanx","h7","p\u{0}","é","a😀","custom-element",""] {
+        assert(find_tag(name) == TAG_KEYS.len())
+    }
+    let opts = Options {url:"https://site.test/",markdown:true}
+    let src = "<DIV><H1>Hi</h1><p>one <b>two</B> <custom-element>three</custom-element></P></div>"
+    assert(rendered(src,opts)? == "# Hi\n\none **two** three")
+}

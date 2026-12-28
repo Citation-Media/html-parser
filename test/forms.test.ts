@@ -1,6 +1,5 @@
+import { parseHtml } from "@citation-media/html-parser";
 import { expect, test } from "vitest";
-
-import { parseHtml } from "../src/index.ts";
 
 const url = "https://firma.de/kontakt/";
 

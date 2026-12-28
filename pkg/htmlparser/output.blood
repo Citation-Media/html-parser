@@ -1,0 +1,369 @@
+namespace htmlparser;
+
+priv const RESULT_CHUNK: u64 = 32768
+
+// A plan contains only field names, separators and fixed-size counters.
+// Values remain in the page and are visited in order, never re-serialized
+// to skip previously emitted bytes.
+@derive(Copy)
+pub enum ResultPart {
+    Literal, Inspect, Diagnostics, Locations, Markup, Coverage, Url, Nodes, Links, Images,
+    Scripts, Frames, ResourceLinks, Media, Meta, Properties, Headings, Counts,
+    Blocks, Attributes, Sheets, Classes, Text, Markdown, Ids, Forms, Selected,
+    Code, Actions, Head, Issues, Items, Invalid, Framework, Islands,
+}
+
+pub struct ResultStep { prefix: str, part: ResultPart }
+
+@derive(Copy)
+pub struct ResultPosition {
+    limit: u64 = RESULT_CHUNK, index: u64 = 0, key: u64 = 0, offset: u64 = 0,
+    started: bool = false, in_list: bool = false, in_string: bool = false,
+}
+
+pub struct ResultCursor {
+    finished: bool = false,
+    steps: Vec<ResultStep> = [], step: u64 = 0, at: ResultPosition = ResultPosition {},
+    problems: Vec<Issue> = [],
+    // Only one ordinary record can cross a chunk boundary. Large text
+    // projections, inline scripts and AST text use source offsets instead.
+    spill: str = "", consumed: u64 = 0,
+}
+
+priv fn ResultCursor.add(mut r: ResultCursor, move prefix: str, part: ResultPart) {
+    r.steps.push(ResultStep { prefix:prefix,part:part })
+}
+
+priv fn ResultCursor.field(mut r: ResultCursor, name: str, part: ResultPart) {
+    let comma = if r.steps.len() == 1 { "" } else { "," }
+    r.add("$comma\"$name\":",part)
+}
+
+priv fn ResultCursor.tree(mut r: ResultCursor) {
+    r.add("{\"version\":1,\"url\":",.Url)
+    r.add(",\"nodes\":",.Nodes)
+    r.add("}",.Literal)
+}
+
+priv fn ResultCursor.plan(mut r: ResultCursor, mut p: Page, opts: Options) {
+    if opts.inspect { r.add("",.Inspect); return }
+    prepare_result(mut p,opts)
+    if opts.operation == "astJson" { r.tree(); return }
+    r.add("{",.Literal)
+    if reports(opts) { r.field("diagnostics",.Diagnostics) }
+    if opts.source_locations { r.field("sourceLocations",.Locations) }
+    if opts.markup { r.field("markup",.Markup) }
+    if opts.selector_stats { r.field("selectorStats",.Coverage) }
+    if opts.ast { r.field("ast",.Literal); r.tree() }
+    if opts.links { r.field("links",.Links) }
+    if opts.images { r.field("images",.Images) }
+    if opts.resources {
+        r.field("resources",.Literal)
+        r.add("{\"scripts\":",.Scripts)
+        r.add(",\"frames\":",.Frames)
+        r.add(",\"links\":",.ResourceLinks)
+        r.add(",\"media\":",.Media)
+        r.add("}",.Literal)
+    }
+    if opts.meta {
+        r.field("meta",.Literal)
+        r.add("{",.Meta)
+        if p.properties.len() > 0 {
+            let comma = if p.meta.len() == 0 { "" } else { "," }
+            r.add("$comma\"properties\":",.Properties)
+        }
+        r.add("}",.Literal)
+    }
+    if opts.headings {
+        r.field("headings",.Headings)
+        r.field("headingCounts",.Counts)
+    }
+    if opts.styles {
+        r.field("styles",.Literal)
+        r.add("{\"blocks\":",.Blocks)
+        r.add(",\"attributes\":",.Attributes)
+        r.add(",\"stylesheets\":",.Sheets)
+        r.add("}",.Literal)
+    }
+    if opts.class_prefixes.is_some() { r.field("classCounts",.Classes) }
+    if opts.text {
+        r.field("text",.Literal)
+        r.add("{\"content\":",.Text)
+        r.add(",\"length\":${p.text.length}}",.Literal)
+    }
+    if opts.markdown {
+        if opts.content_only { p.md = md_content_result(p.md.trim(),opts) }
+        else if std.text.trim_view(p.md).len() != p.md.len() { p.md = p.md.trim() }
+        r.field("markdown",.Markdown)
+    }
+    if opts.ids { r.field("ids",.Ids) }
+    if opts.forms { r.field("forms",.Forms) }
+    if opts.select.is_some() { r.field("selected",.Selected) }
+    if opts.inline_code {
+        r.field("inlineCode",.Literal)
+        r.add("{\"scripts\":",.Code)
+        r.add(",\"eventHandlers\":${p.inline_code.event_handlers},\"javascriptUrls\":${p.inline_code.javascript_urls}",.Literal)
+        r.add(",\"styleElements\":${p.inline_code.style_elements},\"styleAttributes\":${p.inline_code.style_attributes}",.Literal)
+        r.add(",\"formActions\":",.Actions)
+        r.add("}",.Literal)
+    }
+    if opts.head {
+        r.field("head",.Literal)
+        r.add("{\"elements\":",.Head)
+        r.problems = issues(p.head,opts)
+        r.add(",\"issues\":",.Issues)
+        r.add("}",.Literal)
+    }
+    if opts.structured_data {
+        r.field("structuredData",.Literal)
+        r.add("{\"items\":",.Items)
+        r.add(",\"invalid\":",.Invalid)
+        r.add("}",.Literal)
+    }
+    if opts.hydration {
+        r.field("hydration",.Literal)
+        if p.hydration.framework.is_empty() { r.add("null",.Literal) }
+        else {
+            r.add("{\"framework\":",.Framework)
+            r.add(",\"payloadBytes\":${p.hydration.payload_bytes},\"islands\":",.Islands)
+            r.add("}",.Literal)
+        }
+    }
+    r.add("}",.Literal)
+}
+
+priv fn result_value<T: std.Json>(mut out: std.bytes.Bytes, value: T) -> bool {
+    let writer = std.json.Writer.from_bytes(std.mem.replace(mut out,std.bytes.Bytes.new()))
+    writer.value(value)
+    out = writer.finish_bytes()
+    true
+}
+
+// Limit the escape search to the remaining capacity. Both the input and
+// the returned UTF-8 fragments always end on scalar boundaries.
+priv fn result_string(mut out: std.bytes.Bytes, mut at: ResultPosition, s: str) -> bool {
+    if at.limit != RESULT_CHUNK { std.json.push_str(mut out,s); return true }
+    if !at.in_string {
+        out.push_byte('"')
+        at.in_string = true
+    }
+    let bytes: [u8] = s
+    while at.offset < s.len() {
+        if out.len()+8 >= at.limit { return false }
+        let end = s.floor_char_boundary(std.num.min(s.len(),at.offset+at.limit-out.len()-1))
+        let esc = std.json.find_escape(bytes[0..end],at.offset)
+        if esc > at.offset { out.push_bytes(bytes[at.offset..esc]) }
+        at.offset = esc
+        if esc < end {
+            std.json.push_escape_byte(mut out,bytes[esc])
+            at.offset += 1
+        }
+    }
+    out.push_byte('"')
+    at.offset = 0
+    at.in_string = false
+    true
+}
+
+priv fn result_list_start(mut out: std.bytes.Bytes, mut at: ResultPosition) {
+    if !at.in_list { out.push_byte('['); at.in_list = true }
+}
+
+priv fn result_list_end(mut out: std.bytes.Bytes, mut at: ResultPosition) -> bool {
+    out.push_byte(']')
+    at.in_list = false
+    at.index = 0
+    true
+}
+
+priv fn result_list<T: std.Json>(mut out: std.bytes.Bytes, mut at: ResultPosition, items: [T]) -> bool {
+    result_list_start(mut out,mut at)
+    while at.index < items.len() {
+        if out.len() >= at.limit { return false }
+        if at.index > 0 { out.push_byte(',') }
+        let _ = result_value(mut out,items[at.index])
+        at.index += 1
+    }
+    result_list_end(mut out,mut at)
+}
+
+priv fn result_strings(mut out: std.bytes.Bytes, mut at: ResultPosition, items: [str]) -> bool {
+    result_list_start(mut out,mut at)
+    while at.index < items.len() {
+        if out.len() >= at.limit { return false }
+        if at.index > 0 && !at.in_string { out.push_byte(',') }
+        if !result_string(mut out,mut at,items[at.index]) { return false }
+        at.index += 1
+    }
+    result_list_end(mut out,mut at)
+}
+
+priv fn result_nodes(mut out: std.bytes.Bytes, mut at: ResultPosition, nodes: Vec<Node>) -> bool {
+    result_list_start(mut out,mut at)
+    while at.index < nodes.len() {
+        if out.len() >= at.limit { return false }
+        if at.index > 0 && !at.in_string { out.push_byte(',') }
+        if nodes[at.index].value is .Some(text) {
+            if !at.in_string { out.push_str("{\"type\":\"text\",\"value\":") }
+            if !result_string(mut out,mut at,text) { return false }
+            out.push_byte('}')
+        } else {
+            let _ = result_value(mut out,nodes[at.index])
+        }
+        at.index += 1
+    }
+    result_list_end(mut out,mut at)
+}
+
+// Embedded stylesheets may be much larger than the requested fragment.
+priv fn result_blocks(mut out: std.bytes.Bytes, mut at: ResultPosition, blocks: Vec<StyleBlock>) -> bool {
+    result_list_start(mut out,mut at)
+    while at.index < blocks.len() {
+        if out.len() >= at.limit { return false }
+        if !at.in_string {
+            if at.index > 0 { out.push_byte(',') }
+            out.push_str("{\"css\":")
+        }
+        if !result_string(mut out,mut at,blocks[at.index].css) { return false }
+        if blocks[at.index].id is .Some(id) {
+            out.push_str(",\"id\":")
+            std.json.push_str(mut out,id)
+        }
+        out.push_byte('}')
+        at.index += 1
+    }
+    result_list_end(mut out,mut at)
+}
+
+priv fn result_map<T: std.Json>(mut out: std.bytes.Bytes, mut at: ResultPosition, items: Map<str,T>, body: bool) -> bool {
+    if !at.started && !body { out.push_byte('{') }
+    let keys = items.keys_view()
+    while at.key < keys.len() {
+        if out.len() >= at.limit { return false }
+        if at.key > 0 { out.push_byte(',') }
+        let key = keys[at.key]
+        std.json.push_str(mut out,key)
+        out.push_byte(':')
+        if items.get_view(key) is .Some(value) { let _ = result_value<T>(mut out,value) }
+        at.key += 1
+    }
+    if !body { out.push_byte('}') }
+    true
+}
+
+priv fn result_selected(mut out: std.bytes.Bytes, mut at: ResultPosition, groups: Vec<SelectionGroup>, stats: bool) -> bool {
+    if !at.started { out.push_byte('{') }
+    while at.key < groups.len() {
+        if out.len() >= at.limit { return false }
+        let group = groups[at.key]
+        if !at.in_list {
+            if at.key > 0 { out.push_byte(',') }
+            std.json.push_str(mut out,group.key)
+            out.push_byte(':')
+        }
+        if stats { let _ = result_value(mut out,group.stats) }
+        else if !result_list(mut out,mut at,group.items.view_of()) { return false }
+        at.key += 1
+    }
+    out.push_byte('}')
+    true
+}
+
+priv fn result_part(mut out: std.bytes.Bytes, mut at: ResultPosition, part: ResultPart, p: Page, problems: Vec<Issue>) -> bool {
+    match part {
+        .Literal => true,
+        .Inspect => result_list(mut out,mut at,p.inspect.view_of()),
+        .Locations => result_list(mut out,mut at,p.source.locations.view_of()),
+        .Diagnostics => result_list(mut out,mut at,p.diagnostics.view_of()),
+        .Markup => result_value(mut out,p.markup),
+        .Coverage => result_selected(mut out,mut at,p.selected,true),
+        .Url => result_string(mut out,mut at,p.original),
+        .Nodes => result_nodes(mut out,mut at,p.nodes),
+        .Links => result_list(mut out,mut at,p.links.view_of()),
+        .Images => result_list(mut out,mut at,p.images.view_of()),
+        .Scripts => result_list(mut out,mut at,p.resources.scripts.view_of()),
+        .Frames => result_strings(mut out,mut at,p.resources.frames.view_of()),
+        .ResourceLinks => result_list(mut out,mut at,p.resources.links.view_of()),
+        .Media => result_strings(mut out,mut at,p.resources.media.view_of()),
+        .Meta => result_map(mut out,mut at,p.meta,true),
+        .Properties => result_map(mut out,mut at,p.properties,false),
+        .Headings => result_list(mut out,mut at,p.headings.view_of()),
+        .Counts => result_value(mut out,p.counts),
+        .Blocks => result_blocks(mut out,mut at,p.styles.blocks),
+        .Attributes => result_list(mut out,mut at,p.styles.attributes.view_of()),
+        .Sheets => result_strings(mut out,mut at,p.styles.stylesheets.view_of()),
+        .Classes => result_map(mut out,mut at,p.classes,false),
+        .Text => {
+            let end = p.text.content.len() - if p.text.content.ends_with(" ") { 1 } else { 0 }
+            result_string(mut out,mut at,p.text.content[0..end])
+        },
+        .Markdown => result_string(mut out,mut at,p.md),
+        .Ids => result_strings(mut out,mut at,p.ids.items_view()),
+        .Forms => result_list(mut out,mut at,p.forms.view_of()),
+        .Selected => result_selected(mut out,mut at,p.selected,false),
+        .Code => result_strings(mut out,mut at,p.inline_code.scripts.view_of()),
+        .Actions => result_strings(mut out,mut at,p.inline_code.form_actions.view_of()),
+        .Head => result_list(mut out,mut at,p.head.view_of()),
+        .Issues => result_list(mut out,mut at,problems.view_of()),
+        .Items => result_list(mut out,mut at,p.structured.items.view_of()),
+        .Invalid => result_list(mut out,mut at,p.structured.invalid.view_of()),
+        .Framework => result_string(mut out,mut at,p.hydration.framework),
+        .Islands => result_list(mut out,mut at,p.hydration.islands.view_of()),
+    }
+}
+
+// The synchronous API writes directly into one allocation. It uses the
+// very same field plan and record writers as the resumable transport.
+priv fn finish(mut p: Page, opts: Options) -> str {
+    let r = ResultCursor {}
+    r.plan(mut p,opts)
+    let estimate = p.links.len()*128 + p.images.len()*112 + p.text.content.len() + p.md.len() + std.num.min(p.nodes.len()*48,2097152) + 512
+    let out = std.bytes.Bytes.with_capacity(estimate)
+    for step in r.steps {
+        out.push_str(step.prefix)
+        let at = ResultPosition {limit:1u64 << 62}
+        if !result_part(mut out,mut at,step.part,p,r.problems) { return "null" }
+    }
+    out.into_str_lossy()
+}
+
+// Call with the same page and options until finished. Each fragment is
+// valid UTF-8. Their concatenation is one complete JSON value.
+pub fn ResultCursor.next(mut r: ResultCursor, mut p: Page, options: Options) -> str {
+    if r.finished { return "" }
+    if r.steps.is_empty() { r.plan(mut p,options) }
+    if r.consumed+RESULT_CHUNK <= r.spill.len() {
+        let end = r.spill.floor_char_boundary(r.consumed+RESULT_CHUNK)
+        let piece = r.spill[r.consumed..end].clone()
+        r.consumed = end
+        if end == r.spill.len() {
+            r.finished = r.step == r.steps.len()
+            r.spill = ""
+            r.consumed = 0
+        }
+        return piece
+    }
+    let out = std.bytes.Bytes.with_capacity(RESULT_CHUNK+256)
+    if !r.spill.is_empty() {
+        out.push_str(r.spill[r.consumed..r.spill.len()])
+        r.spill = ""
+        r.consumed = 0
+    }
+    while r.step < r.steps.len() && out.len()+128 < RESULT_CHUNK {
+        if !r.at.started { out.push_str(r.steps[r.step].prefix) }
+        if !result_part(mut out,mut r.at,r.steps[r.step].part,p,r.problems) {
+            r.at.started = true
+            break
+        }
+        r.step += 1
+        r.at = ResultPosition {}
+    }
+    let s = out.into_str_lossy()
+    if s.len() > RESULT_CHUNK {
+        r.spill = s
+        r.consumed = r.spill.floor_char_boundary(RESULT_CHUNK)
+        return r.spill[0..r.consumed].clone()
+    }
+    r.finished = r.step == r.steps.len()
+    s
+}

@@ -1,0 +1,48 @@
+namespace htmlparser;
+
+// A lossless lexical alternative to building the complete semantic AST.
+// The cursor also records a pending byte range when a single raw token
+// spans chunks. No source views or allocated pointers survive a read.
+pub struct TokenReader {
+    cursor: htmltokens.Cursor = htmltokens.Cursor {},
+    offset: u64 = 0, finished: bool = false,
+}
+
+priv fn token_type(kind: u32) -> str {
+    if kind == OPEN { return "open" }
+    if kind == CLOSE { return "close" }
+    if kind == EMPTY { return "empty" }
+    if kind == DECL { return "declaration" }
+    if kind == TEXT || kind == htmltokens.CDATA { return "text" }
+    "incomplete"
+}
+
+// Pass the same UTF-8 bytes until finished. Concatenate the returned
+// chunks to obtain a JSON array, including for an empty document.
+pub fn TokenReader.read_json(mut r: TokenReader, src: [u8]) -> Option<str> {
+    if r.finished || r.offset > r.cursor.at || r.cursor.at > src.len() { return .None }
+    let out = std.text.with_capacity(32768)
+    if r.cursor.at == 0 { out.push("[") }
+    while r.offset < src.len() && out.len() < 32768 {
+        if r.offset == r.cursor.at {
+            let t = r.cursor.next_bytes(src) ?? return .None
+            if r.offset > 0 { out.push(",") }
+            let kind = token_type(t.kind)
+            out.push("{\"type\":\"$kind\",\"start\":${r.offset},\"end\":${t.after},\"raw\":\"")
+        }
+        // Split even multi-megabyte scripts without breaking a scalar.
+        let end = std.num.min(r.offset+8192,r.cursor.at)
+        while end < r.cursor.at && (src[end] & 192) == 128 { end -= 1 }
+        if end <= r.offset { return .None }
+        let piece = std.text.from_utf8_slice(src[r.offset..end]) ?? return .None
+        let quoted = std.json.encode(piece)
+        out.push(quoted[1..quoted.len()-1])
+        r.offset = end
+        if end == r.cursor.at { out.push("\"}") }
+    }
+    if r.offset == src.len() {
+        out.push("]")
+        r.finished = true
+    }
+    .Some(out)
+}

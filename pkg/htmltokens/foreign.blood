@@ -1,0 +1,152 @@
+namespace htmltokens;
+
+// An integration point is itself foreign, but its children normally use
+// HTML tokenization. MathML has two exceptions and an SVG entry point.
+@derive(Copy,std.Eq)
+pub enum Space { Html, Svg, Math, SvgPoint, MathPoint, HtmlAnnotation, Annotation }
+
+pub fn in_foreign(parent: Space) -> bool {
+    parent == .Svg || parent == .Math || parent == .Annotation
+}
+
+pub fn html_encoding(value: str) -> bool {
+    std.text.eq_ignore_ascii_case(value,"text/html") || std.text.eq_ignore_ascii_case(value,"application/xhtml+xml")
+}
+
+pub fn child_space(parent: Space, tag: str, encoded: bool) -> Space {
+    if parent == .Svg {
+        return match tag {
+            "foreignobject" | "title" | "desc" => .SvgPoint
+            _ => .Svg
+        }
+    }
+    if parent == .Annotation && tag == "svg" { return .Svg }
+    if parent == .Math || parent == .Annotation {
+        return match tag {
+            "mi" | "mo" | "mn" | "ms" | "mtext" => .MathPoint
+            "annotation-xml" => if encoded { .HtmlAnnotation } else { .Annotation }
+            _ => .Math
+        }
+    }
+    if parent == .MathPoint && (tag == "mglyph" || tag == "malignmark") { return .Math }
+    if tag == "svg" { return .Svg }
+    if tag == "math" { return .Math }
+    .Html
+}
+
+pub fn exits_foreign(tag: str, styled: bool) -> bool {
+    match tag {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" |
+        "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" |
+        "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" |
+        "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table" |
+        "tt" | "u" | "ul" | "var" => true
+        "font" => styled
+        _ => false
+    }
+}
+
+pub struct Boundary { tag: str, mode: Space }
+
+priv fn current_space(c: Cursor) -> Space {
+    if c.boundaries.is_empty() { c.initial } else { c.boundaries[c.boundaries.len()-1].mode }
+}
+
+// Keep only names that can change the tokenizer mode. A long run of
+// paths or groups inside an SVG does not grow the boundary stack.
+priv fn html_tag(mut c: Cursor, src: [u8], start: u64, end: u64, after: u64, kind: u32) -> bool {
+    if c.initial == .Html && c.boundaries.is_empty() && !(end-start == 3 && matches(src,start,"svg")) &&
+       !(end-start == 4 && matches(src,start,"math")) { return true }
+    if end-start > 14 { return !in_foreign(current_space(c)) }
+    let tag = std.text.ascii_lower_str(std.text.from_utf8_slice(src[start..end]) ?? return false)
+    let boundary = match tag {
+        "svg" | "math" | "foreignobject" | "title" | "desc" | "mi" | "mn" | "mo" | "ms" |
+        "mtext" | "annotation-xml" | "mglyph" | "malignmark" => true
+        _ => false
+    }
+    if kind == CLOSE {
+        if c.repair_html && (tag == "p" || tag == "br") {
+            while !c.boundaries.is_empty() && in_foreign(current_space(c)) { c.boundaries.truncate(c.boundaries.len()-1) }
+        }
+        if boundary || (!c.boundaries.is_empty() && c.boundaries[c.boundaries.len()-1].tag == tag) {
+            let i = c.boundaries.len()
+            while i > 0 {
+                i -= 1
+                if c.boundaries[i].tag == tag { c.boundaries.truncate(i); break }
+            }
+        }
+        return false
+    }
+    let encoded = false
+    let styled = false
+    if tag == "annotation-xml" || tag == "font" {
+        let attrs = std.text.from_utf8_slice(src[end..after]) ?? ""
+        if tag == "annotation-xml" { encoded = html_encoding(attribute(attrs,"encoding") ?? "") }
+        else { styled = attribute(attrs,"size").is_some() || attribute(attrs,"color").is_some() || attribute(attrs,"face").is_some() }
+    }
+    let breakout = c.repair_html && in_foreign(current_space(c)) && exits_foreign(tag,styled)
+    if breakout {
+        while !c.boundaries.is_empty() && in_foreign(current_space(c)) { c.boundaries.truncate(c.boundaries.len()-1) }
+    }
+    let parent = current_space(c)
+    let mode: Space = if breakout { .Html } else { child_space(parent,tag,encoded) }
+    let html_child = mode == .Html && parent != .Html && !match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "keygen" | "link" |
+        "meta" | "param" | "source" | "track" | "wbr" | "head" | "html" | "body" | "frameset" => true
+        _ => false
+    }
+    if (boundary || html_child) && (kind == OPEN || mode == .Html) && (parent != .Html || mode != .Html || !c.boundaries.is_empty()) {
+        c.boundaries.push(Boundary {tag,mode})
+    }
+    mode == .Html
+}
+
+// In a select, ignored tags must not switch to a foreign, RCDATA or
+// raw-text mode. Track only state that can change subsequent tokenization.
+// The tree builder decides which of the tokens to emit as elements.
+priv fn html_mode(mut c: Cursor, src: [u8], start: u64, end: u64, after: u64, kind: u32) -> bool {
+    if c.repair_html {
+        let len = end-start
+        if c.select_mode {
+            if len > 8 { return false }
+            let name = std.text.ascii_lower_str(std.text.from_utf8_slice(src[start..end]) ?? return false)
+            if name == "select" || (kind != CLOSE && (name == "textarea" || name == "input" || name == "keygen")) ||
+                (c.table_depth > 0 && table_break(name)) {
+                c.select_mode = false
+                if name == "select" { return false }
+            } else if name == "template" && kind != CLOSE {
+                c.select_mode = false
+                c.select_templates.push(c.templates+1)
+            } else if name != "script" && name != "template" { return false }
+        } else if len == 6 && matches(src,start,"select") && kind != CLOSE && !in_foreign(current_space(c)) {
+            c.select_mode = true
+        }
+        if len == 8 && matches(src,start,"template") {
+            if kind != CLOSE { c.templates += 1 }
+            else if c.templates > 0 {
+                let n = c.select_templates.len()
+                if n > 0 && c.select_templates[n-1] == c.templates {
+                    c.select_templates.truncate(n-1)
+                    c.select_mode = true
+                }
+                c.templates -= 1
+            }
+        }
+        if len == 5 && matches(src,start,"table") {
+            if kind != CLOSE { c.table_depth += 1 }
+            else if c.table_depth > 0 { c.table_depth -= 1 }
+        }
+        if c.table_depth > 0 && !c.boundaries.is_empty() && !in_foreign(current_space(c)) &&
+            len <= 7 && table_break(std.text.ascii_lower_str(std.text.from_utf8_slice(src[start..end]) ?? return false)) {
+            c.boundaries.clear()
+        }
+    }
+    html_tag(mut c,src,start,end,after,kind)
+}
+
+priv fn table_break(name: str) -> bool {
+    match name {
+        "table" | "caption" | "tbody" | "tfoot" | "thead" | "td" | "tr" | "th" => true
+        _ => false
+    }
+}

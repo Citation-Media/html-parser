@@ -1,0 +1,264 @@
+namespace htmlparser;
+
+priv fn read_base(mut p: Page, tag: str, a: Attrs, head: bool, markdown: bool = false) {
+    if p.settled { return }
+    if tag != "base" {
+        p.settled = !head && tag != "html"
+        return
+    }
+    let href = attr(a,"href").trim()
+    if !href.is_empty() {
+        p.settled = true
+        let base = p.base.resolve(href) catch { std.Malformed { .. } => return }
+        p.base = base
+        update_origin(mut p,markdown)
+    }
+}
+
+priv fn metadata(mut p: Page, tag: str, a: Attrs) {
+    if tag == "html" {
+        if a.get_cloned("lang") is .Some(lang) { p.meta.insert("language", lang) }
+    } else if tag == "link" && has_word(lower(attr(a,"rel")), "canonical") {
+        let href = attr(a,"href")
+        if !href.is_empty() {
+            let url = resolve(mut p,href)
+            p.meta.insert("canonical",url)
+        } else { let _ = p.meta.remove("canonical") }
+    } else if tag == "meta" && a.contains("content") {
+        let value = attr(a,"content")
+        let prop = lower(attr(a,"property"))
+        if !prop.is_empty() && !p.properties.contains(prop) && p.properties.len() < 50 {
+            p.properties.insert(prop.clone(), value.clone())
+        }
+        if std.text.trim_view(value).is_empty() { return }
+        let name = lower(a.get_cloned("name").unwrap_or(prop))
+        if name == "viewport" || ((name == "generator" || name == "description") && !p.meta.contains(name)) {
+            p.meta.insert(name, value)
+        } else if name == "robots" {
+            let joined = if p.meta.get_view(name) is .Some(old) { "$old, $value" } else { value.clone() }
+            p.meta.insert(name,joined)
+        } else if name == "og:image" && !p.meta.contains("image") {
+            let url = resolve(mut p,value)
+            p.meta.insert("image",url)
+        }
+    }
+}
+
+priv fn unique(mut items: Vec<str>, s: str) {
+    if !items.contains(s) { items.push(s.clone()) }
+}
+
+priv fn resource(mut p: Page, tag: str, a: Attrs, head: bool, media: bool) {
+    if tag == "script" && p.resources.scripts.len() < 500 {
+        let address: Option<str> = if a.get_view("src") is .Some(src) && !src.is_empty() {
+            .Some(resolve(mut p,src))
+        } else { .None }
+        p.resources.scripts.push(Script {
+            attributes:a.keys(), head:head, src:address, mime:a.get_cloned("type")
+        })
+    } else if tag == "link" && p.resources.links.len() < 500 {
+        if a.get_view("href") is .Some(href) && !std.text.trim_view(href).is_empty() {
+            let url = resolve(mut p,href)
+            p.resources.links.push(ResourceLink { href:url, rel:attr(a,"rel"), mime:optional(attr(a,"type")) })
+        }
+    } else if tag == "iframe" && p.resources.frames.len() < 500 {
+        if a.get_view("src") is .Some(src) && !std.text.trim_view(src).is_empty() {
+            let url = resolve(mut p,src)
+            p.resources.frames.push(url)
+        }
+    } else if media && p.resources.media.len() < 500 {
+        let key = if tag == "object" { "data" } else { "src" }
+        if a.get_view(key) is .Some(src) && !src.is_empty() && !src.starts_with("data:") {
+            let url = resolve(mut p,src)
+            unique(mut p.resources.media,url)
+        }
+        if p.resources.media.len() < 500 && a.get_view("srcset") is .Some(set) {
+            for url in sources(mut p,set) {
+                unique(mut p.resources.media,url)
+                if p.resources.media.len() == 500 { break }
+            }
+        }
+    }
+}
+
+priv fn styles(mut p: Page, tag: str, a: Attrs) {
+    if tag == "link" {
+        let rel = lower(attr(a,"rel"))
+        let href = attr(a,"href")
+        if !href.is_empty() && (has_word(rel,"stylesheet") || (rel.contains("preload") && lower(attr(a,"as")) == "style")) {
+            let url = resolve(mut p,href)
+            unique(mut p.styles.stylesheets, url)
+        }
+    }
+    if p.styles.attributes.len() < 2000 && a.get_cloned("style") is .Some(css) {
+        if css.is_empty() { return }
+        let element = tag.clone()
+        if a.get_view("id") is .Some(id) && !id.is_empty() {
+            element.push("#")
+            element.push(id)
+        }
+        if a.get_view("class") is .Some(cls) {
+            let start = skip_space(cls,0)
+            if start < cls.len() {
+                element.push(".")
+                element.push(cls[start..word_end(cls,start)])
+            }
+        }
+        p.styles.attributes.push(StyleAttr { css:css, element:element })
+    }
+}
+
+priv fn inline_attrs(mut p: Page, tag: str, a: Attrs) {
+    for entry in a.entries {
+        let key = entry.key
+        if key.len() > 2 && key.starts_with("on") { p.inline_code.event_handlers += 1 }
+        if (key == "href" || key == "src" || key == "action" || key == "formaction") && matches(entry.value,skip_space(entry.value,0),"javascript:") {
+            p.inline_code.javascript_urls += 1
+        }
+    }
+    if a.get_view("style") is .Some(css) && !std.text.trim_view(css).is_empty() { p.inline_code.style_attributes += 1 }
+    if tag == "style" { p.inline_code.style_elements += 1 }
+    if tag == "form" && a.get_view("action") is .Some(action) && !action.is_empty() {
+        let url = resolve(mut p,action)
+        unique(mut p.inline_code.form_actions, url)
+    }
+}
+
+priv fn executable(mime: str) -> bool {
+    mime.is_empty() || one_of(mime, " module application/ecmascript application/javascript application/x-ecmascript application/x-javascript text/ecmascript text/javascript text/javascript1.0 text/javascript1.1 text/javascript1.2 text/javascript1.3 text/javascript1.4 text/javascript1.5 text/jscript text/livescript text/x-ecmascript text/x-javascript ")
+}
+
+priv const FRAMEWORK_LIMIT: u64 = 1000
+priv const JSON_LD_LIMIT: u64 = 524288
+priv const STYLE_LIMIT: u64 = 2000000
+
+// Head reports need the UTF-8 size, hydration the UTF-16 length. Most
+// scripts never need their full contents. Three UTF-8 bytes per UTF-16
+// unit suffice for the prefixes inspected by the respective consumers.
+@derive(Copy)
+pub struct RawCapture {
+    bytes: u64 = 0, units: u64 = 0, keep: u64 = 0,
+    hydrate: bool = false, inline: bool = false, ld: bool = false,
+}
+
+priv fn raw_capture(p: Page, opts: Options, f: Frame) -> RawCapture {
+    let c = RawCapture {}
+    if f.tag == "style" && opts.styles && p.styles.blocks.len() < 200 {
+        c.keep = 3*STYLE_LIMIT
+    }
+    if f.tag != "script" { return c }
+    let local = !f.attrs.contains("src")
+    let mime = lower(attr(f.attrs,"type").trim())
+    c.hydrate = local && opts.hydration
+    c.inline = local && opts.inline_code && p.inline_code.scripts.len() < 500 && executable(mime)
+    c.ld = opts.structured_data && p.blocks < 50 && before(mime,";").trim() == "application/ld+json"
+    if c.inline { c.keep = std.u64.MAX }
+    else if c.ld { c.keep = 3*JSON_LD_LIMIT }
+    else if c.hydrate { c.keep = 3*FRAMEWORK_LIMIT }
+    c
+}
+
+priv fn capture_raw(mut f: Frame, text: str) {
+    let before = f.raw.bytes
+    f.raw.bytes += text.len()
+    if f.raw.hydrate { f.raw.units += length(text) }
+    if before >= f.raw.keep { return }
+    if f.raw.bytes <= f.raw.keep { f.text.push(text) }
+    else { f.text.push(text[0..text.floor_char_boundary(f.raw.keep-before)]) }
+}
+
+priv fn framework(id: str, data: str) -> str {
+    if id == "__NEXT_DATA__" { return "next-pages" }
+    if id == "__NUXT_DATA__" { return "nuxt" }
+    if id == "ng-state" { return "angular" }
+    let sample = collapse(limit(data,FRAMEWORK_LIMIT)).replace(" ","")
+    if sample.contains("self.__next_f") { return "next-app" }
+    if sample.contains("window.__NUXT__=") { return "nuxt" }
+    if sample.contains("__sveltekit_") && sample.contains("={") { return "sveltekit" }
+    if sample.contains("window.__remixContext=") || sample.contains("window.__reactRouterContext=") { return "remix" }
+    ""
+}
+
+priv fn island(mut p: Page, opts: Options, f: Frame) {
+    let a = f.attrs
+    let props = attr(a,"props")
+    let bytes = length(props)
+    for i in 0..props.len() {
+        let c = props.byte(i)
+        if c == 34 { bytes += 5 }
+        if c == 38 || c == 39 { bytes += 4 }
+        if c == 60 || c == 62 { bytes += 3 }
+    }
+    p.hydration.framework = "astro"
+    p.hydration.payload_bytes += bytes
+    let i = p.hydration.islands.len()
+    if i >= 200 { return }
+    if opts.positions { p.spots.push(Spot { index:i, island:true, skipped:f.scope.skipped, carousel:f.scope.carousel, fixed:f.scope.fixed, text:p.flow, images:p.pictures }) }
+    let path = before(attr(a,"component-url"),"?").split("/")
+    p.hydration.islands.push(Island {
+        uid:attr(a,"uid"), component:path[path.len()-1].clone(), client:attr(a,"client"),
+        props_bytes:bytes, server_rendered:a.contains("ssr")
+    })
+}
+
+priv fn nodes(mut out: Structured, v: std.json.Value) {
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(child) { nodes(mut out,child) }
+        }
+    } else if v.is_object() {
+        if v.get_view("@graph") is .Some(g) {
+            if g.is_array() {
+                for i in 0..g.len() {
+                    let .Some(child) = g.at_view(i) else { continue }
+                    if !child.is_object() { continue }
+                    if v.get_view("@context") is .Some(context) && child.get_view("@context").is_none() {
+                        let obj = std.json.object()
+                        obj.push("@context",context)
+                        if child is .Object { keys, values } {
+                            for k in 0..keys.len() { obj.push(keys.get(k), values.get(k)) }
+                        }
+                        out.items.push(obj.finish())
+                    } else { out.items.push(child.to_owned()) }
+                }
+                return
+            }
+        }
+        out.items.push(v.clone())
+    }
+}
+
+priv fn json_ld(mut p: Page, text: str) {
+    if p.blocks >= 50 { return }
+    let index = p.blocks
+    p.blocks += 1
+    let s = limit(text,JSON_LD_LIMIT).trim()
+    for prefix in ["<!--","/* <![CDATA[ */","<![CDATA["] {
+        if s.starts_with(prefix) { s = s[prefix.len()..s.len()].trim() }
+    }
+    for suffix in ["-->","/* ]]> */","]]>"] {
+        if s.ends_with(suffix) { s = s[0..s.len()-suffix.len()].trim() }
+    }
+    if s.is_empty() { return }
+    let value = std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => {
+            p.structured.invalid.push(Invalid { index:index, error:"Invalid JSON-LD" })
+            return
+        }
+    }
+    nodes(mut p.structured,value)
+}
+
+priv fn script(mut p: Page, f: Frame) {
+    if f.raw.ld { json_ld(mut p,f.text) }
+    if f.raw.inline && p.inline_code.scripts.len() < 500 && !std.text.trim_view(f.text).is_empty() {
+        p.inline_code.scripts.push(f.text.clone())
+    }
+    if f.raw.hydrate {
+        let key = framework(attr(f.attrs,"id"),f.text)
+        if !key.is_empty() {
+            let n = (p.payloads.get(key) ?? 0) + f.raw.units
+            p.payloads.insert(key,n)
+        }
+    }
+}

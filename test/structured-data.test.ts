@@ -1,6 +1,5 @@
+import { parseHtml, readStructuredData } from "@citation-media/html-parser";
 import { describe, expect, test } from "vitest";
-
-import { parseHtml, readStructuredData } from "../src/index.ts";
 
 const url = "https://example.com/blog/post/";
 

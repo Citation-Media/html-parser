@@ -1,0 +1,199 @@
+namespace htmlwalk;
+
+priv fn gather(mut w: Walker, mut out: Vec<Event>) {
+    while w.next() is .Some(e) { out.push(e) }
+    assert(!w.failed)
+}
+
+priv fn events(src: str, split: u64) -> Vec<Event> {
+    let w = Walker {}
+    let out: Vec<Event> = []
+    w.push(src[0..split],false)
+    gather(mut w,mut out)
+    w.push(src[split..src.len()],true)
+    gather(mut w,mut out)
+    assert(w.next().is_none())
+    out
+}
+
+priv fn check_events(src: str, out: Vec<Event>, expected: Vec<Event>) {
+    let at: u64 = 0
+    assert(out.len() == expected.len())
+    for i in 0..out.len() {
+        let a = out[i]
+        let b = expected[i]
+        assert(a.start_byte == at && a.raw == src[at..a.end_byte])
+        assert(a.kind == b.kind && a.tag == b.tag && a.value == b.value)
+        assert(a.name_start == b.name_start && a.name_end == b.name_end)
+        assert(a.depth == b.depth && a.implicit == b.implicit && a.unmatched == b.unmatched)
+        assert(a.attributes.len() == b.attributes.len())
+        for j in 0..a.attributes.len() {
+            let x = a.attributes[j]
+            let y = b.attributes[j]
+            assert(x.key == y.key && x.raw == y.raw && x.value == y.value)
+        }
+        if a.implicit {
+            assert(a.raw.is_empty())
+        } else if a.kind == "open" || a.kind == "close" {
+            assert(std.text.eq_ignore_ascii_case(src[a.name_start..a.name_end],a.tag))
+        }
+        at = a.end_byte
+    }
+    assert(at == src.len())
+}
+
+test "all UTF-8 boundaries preserve tags, values, names, declarations and byte ranges" {
+    let src = "<!doctype html>☀<PrE X='1&gt;2' disabled x=dup>\n&amp; &#x1F98A;</pRE><!-- x > -->ü<br></i><broken"
+    let expected = events(src,0)
+    assert(expected[0].kind == "declaration")
+    assert(expected[2].tag == "pre" && expected[2].attributes.len() == 3)
+    let attr = expected[2].attributes[0]
+    assert(attr.key == "x" && attr.raw == "1&gt;2" && attr.value == "1>2")
+    assert(expected[2].attributes[1].key == "disabled" && expected[2].attributes[1].value.is_empty())
+    assert(expected[3].kind == "text" && expected[3].value == "\n& 🦊")
+    assert(expected[4].kind == "close" && !expected[4].implicit)
+    assert(expected[7].kind == "open" && expected[7].tag == "br")
+    assert(expected[8].kind == "close" && expected[8].tag == "br" && expected[8].implicit)
+    assert(expected[9].unmatched && !expected[9].implicit && expected[9].tag == "i")
+    assert(expected[10].kind == "incomplete" && expected[10].raw == "<broken")
+    for i in 0..=src.len() {
+        if src.is_char_boundary(i) { check_events(src,events(src,i),expected) }
+    }
+}
+
+test "raw text and character references survive single-character chunks" {
+    let src = "<SCRIPT>x <b> &amp; </scripted>☀</sCRIPT><style>&amp;</style><textarea>&amp; <i></textarea><title>&amp;</title>"
+    let expected = events(src,0)
+    assert(expected.len() == 12)
+    assert(expected[1].value == "x <b> &amp; </scripted>☀")
+    assert(expected[4].value == "&amp;")
+    assert(expected[7].value == "& <i>")
+    assert(expected[10].value == "&")
+    let w = Walker {}
+    let out: Vec<Event> = []
+    for c in src.chars() {
+        w.push(std.text.from_scalar(c),false)
+        gather(mut w,mut out)
+    }
+    w.push("",true)
+    gather(mut w,mut out)
+    check_events(src,out,expected)
+}
+
+priv fn tree(src: str) -> str {
+    let s = ""
+    for e in events(src,src.len()/2) {
+        if e.implicit { s.push("*") }
+        if e.kind == "close" { s.push("/") }
+        s.push("${e.tag}${e.depth} ")
+    }
+    s
+}
+
+test "implied table bodies stay scoped to the nearest table and close before new sections" {
+    assert(tree("<table><tr><td><table><tr></table><tr><th><tfoot><tr></table>") ==
+        "table0 *tbody1 tr2 td3 table4 *tbody5 tr6 */tr6 */tbody5 /table4 */td3 */tr2 tr2 th3 */th3 */tr2 */tbody1 tfoot1 tr2 */tr2 */tfoot1 /table0 ")
+    for tag in ["thead","tbody","tfoot"] {
+        let src = "<table><tr><$tag></table>"
+        let out = events(src,0)
+        check_events(src,out,out)
+        assert(out[1].tag == "tbody" && out[1].implicit && out[1].start_byte == 7)
+        assert(out[4].tag == "tbody" && out[4].implicit && out[4].start_byte == 11)
+        assert(out[5].tag == tag && !out[5].implicit)
+    }
+}
+
+test "implicit siblings, misnested closes and EOF maintain depth" {
+    assert(tree("<ul><li><p><li><b></ul><i>") == "ul0 li1 p2 */p2 */li1 li1 b2 */b2 */li1 /ul0 i0 */i0 ")
+    assert(tree("<p><em><div><img><x/></div>") == "p0 em1 */em1 */p0 div0 img1 */img1 x1 */x1 /div0 ")
+    assert(tree("<dl><dt><dd></dl>") == "dl0 dt1 */dt1 dd1 */dd1 /dl0 ")
+}
+
+test "long text splits at scalar and entity boundaries, independently of pushes" {
+    let src = ""
+    for _ in 0..65533 { src.push("a") }
+    src.push("&amp;🦊")
+    let out = events(src,65535)
+    check_events(src,out,events(src,0))
+    assert(out.len() == 2 && out[0].end_byte == 65533 && out[1].value == "&🦊")
+}
+
+test "depth and feed failures are explicit and terminal" {
+    let w = Walker { max_depth:2 }
+    w.push("<a><b><c>",true)
+    assert(w.next().is_some() && w.next().is_some() && w.next().is_none())
+    assert(w.failed && w.depth_exceeded)
+    let done = Walker {}
+    done.push("",true)
+    assert(done.next().is_none() && !done.failed)
+    done.push("unexpected",true)
+    assert(done.failed && !done.depth_exceeded)
+}
+
+test "nonvoid HTML slashes preserve children, raw text and explicit closing ranges" {
+    let src = "<div/><script/>if (x < b) y = '<i>';</script><style/>a > b{}</style></div>"
+    let out = events(src,15)
+    assert(out.len() == 8 && out[1].depth == 1 && out[2].value == "if (x < b) y = '<i>';")
+    assert(out[3].kind == "close" && !out[3].implicit && out[3].tag == "script")
+    assert(out[5].value == "a > b{}" && !out[6].implicit)
+    assert(tree("<svg><path/><g/></svg>") == "svg0 path1 */path1 g1 */g1 /svg0 ")
+}
+
+test "deep repeated tags and unmatched closes restore the previous open name" {
+    let src = ""
+    for _ in 0..800 { src.push("<div>") }
+    for _ in 0..2000 { src.push("</no>") }
+    for _ in 0..800 { src.push("</div>") }
+    let out = events(src,6000)
+    assert(out.len() == 3600 && out[800].unmatched && out[2799].unmatched)
+    assert(out[2800].depth == 799 && out[3599].depth == 0 && !out[3599].unmatched)
+    let protected = events("<b><template></b></template></b>",6)
+    assert(protected[2].unmatched && !protected[4].unmatched)
+}
+
+test "range profile skips raw copies and attributes but retains decoded text and structural events" {
+    let source = "<!--α--><table><tr><td CLASS='x&amp;y'>🦊&amp;B</table><script>x&amp;</script></i><a"
+    let spans = ranges(source.clone())
+    let full = Walker {}
+    full.push(source,true)
+    let count: u64 = 0
+    while full.next() is .Some(a) {
+        let b = spans.next() ?? fail std.NotFound {}
+        assert(b.raw.is_empty() && b.attributes.is_empty())
+        assert(a.kind == b.kind && a.tag == b.tag && a.value == b.value)
+        assert(a.implicit == b.implicit && a.unmatched == b.unmatched && a.depth == b.depth)
+        assert(a.start_byte == b.start_byte && a.end_byte == b.end_byte)
+        assert(a.name_start == b.name_start && a.name_end == b.name_end)
+        assert(a.raw == spans.feed.src[b.start_byte..b.end_byte])
+        if b.kind == "open" && b.tag == "td" {
+            let attrs = spans.feed.src[b.name_end..b.end_byte-1]
+            let cls = htmltokens.attribute(attrs,"class") ?? fail std.NotFound {}
+            assert(cls == "x&amp;y" && a.attributes[0].value == "x&y")
+        }
+        count += 1
+    }
+    assert(count > 10 && spans.next().is_none() && !spans.failed && !full.failed)
+}
+
+test "range text stays whole and streaming keeps CRLF together at 64 KiB" {
+    let text = "\r\n"
+    for _ in 0..65533 { text.push("a") }
+    text.push("\r\n  b ")
+    let src = "<pre>$text</pre>"
+    let whole = ranges(src.clone())
+    let open = whole.next() ?? fail std.NotFound {}
+    let event = whole.next() ?? fail std.NotFound {}
+    let close = whole.next() ?? fail std.NotFound {}
+    assert(open.tag == "pre" && event.kind == "text" && close.kind == "close")
+    assert(event.value == text && whole.next().is_none() && !whole.failed)
+    let w = Walker {}
+    w.push(src[0..65541],false)
+    let _ = w.next() ?? fail std.NotFound {}
+    assert(w.next().is_none())
+    w.push(src[65541..src.len()],true)
+    let left = w.next() ?? fail std.NotFound {}
+    let right = w.next() ?? fail std.NotFound {}
+    assert(left.value.len() == 65535 && right.value.starts_with("\r\n"))
+    assert(left.end_byte == right.start_byte && left.end_byte == 65540)
+    assert(!w.failed)
+}

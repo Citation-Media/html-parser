@@ -1,0 +1,317 @@
+namespace htmlparser;
+
+@derive(std.Json)
+pub struct Source { css: str, origin: str, element: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct Declaration {
+    selector: str, origin: str, property: str, value: str, block: u64,
+    at_rules: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Sheet { declarations: Vec<Declaration> = [], imports: Vec<str> = [] }
+
+@derive(std.Json)
+pub struct Definition { value: str, origin: str, selector: str }
+
+@derive(std.Json)
+pub struct Variable {
+    name: str, uses: u64 = 0, definitions: Vec<Definition> = [],
+    @std.Json(omit_empty:true) color: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Paint {
+    property: str, color: str, alpha: f64, selector: str, origin: str,
+    @std.Json(omit_empty:true) variable: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Font {
+    family: str, stack: str, selector: str, origin: str,
+    @std.Json(omit_empty:true) variable: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct StyleMap {
+    variables: Vec<Variable> = [], colors: Vec<Paint> = [], fonts: Vec<Font> = [],
+    font_faces: Vec<Map<str,str>> = [], imports: Vec<str> = [],
+}
+
+priv fn unquote(s: str) -> str {
+    let v = s.trim()
+    if v.len() >= 2 && (v.byte(0) == 34 || v.byte(0) == 39) && v.byte(v.len()-1) == v.byte(0) { return v[1..v.len()-1].clone() }
+    v
+}
+
+priv fn statement(mut sheet: Sheet, s: str, origin: str, stack: Vec<str>, blocks: Vec<u64>) {
+    if s.starts_with("@import") {
+        let v = s[7..s.len()].trim()
+        if v.starts_with("url(") { v = before(v[4..v.len()].clone(),")").trim() }
+        if v.starts_with("\"") || v.starts_with("'") { v = before(v[1..v.len()].clone(),v[0..1].clone()) }
+        if !v.is_empty() { sheet.imports.push(v) }
+        return
+    }
+    if stack.len() == 0 { return }
+    let at = s.find(":") catch { std.NotFound { .. } => return }
+    let key = s[0..at].trim()
+    if key.is_empty() { return }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(alpha(c) || c == 95 || c == 45 || (c >= 48 && c <= 57)) { return }
+    }
+    let value = s[at+1..s.len()].trim()
+    if lower(value).ends_with("!important") { value = value[0..value.len()-10].trim() }
+    let d = Declaration { selector:"",origin:origin.clone(),property:if key.starts_with("--") { key } else { lower(key) },value:value,block:blocks[blocks.len()-1] }
+    for rule in stack {
+        if rule.starts_with("@") {
+            d.at_rules.push(rule.clone())
+            if lower(rule) == "@font-face" { d.selector = "@font-face" }
+        } else { d.selector = rule.clone() }
+    }
+    sheet.declarations.push(d)
+}
+
+priv fn stylesheet(mut sheet: Sheet, css: str, origin: str, element: str, offset: u64) -> u64 {
+    let stack: Vec<str> = []
+    let blocks: Vec<u64> = []
+    let opened = offset
+    if !element.is_empty() {
+        opened += 1
+        stack.push(element.clone())
+        blocks.push(opened)
+    }
+    let i: u64 = 0
+    let start: u64 = 0
+    let quote: u8 = 0
+    let depth: u64 = 0
+    let buf = ""
+    while i < css.len() {
+        let c = css.byte(i)
+        if c == 92 && i+1 < css.len() { i += 2
+            continue
+        }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 39 || c == 34 { quote = c }
+        else if c == 47 && matches(css,i,"/*") {
+            buf.push(css[start..i])
+            let end = css.find_from("*/",i+2) catch { std.NotFound { .. } => return opened }
+            i = end+2
+            start = i
+            continue
+        } else if c == 40 { depth += 1 }
+        else if c == 41 && depth > 0 { depth -= 1 }
+        else if depth == 0 && (c == 123 || c == 125 || c == 59) {
+            buf.push(css[start..i])
+            if c == 123 {
+                opened += 1
+                stack.push(collapse(buf.trim()))
+                blocks.push(opened)
+            } else {
+                statement(mut sheet,buf.trim(),origin,stack,blocks)
+                if c == 125 && stack.len() > 0 {
+                    let _ = stack.pop() catch { std.NotFound { .. } => return opened }
+                    let _ = blocks.pop() catch { std.NotFound { .. } => return opened }
+                }
+            }
+            buf = ""
+            start = i+1
+        }
+        i += 1
+    }
+    buf.push(css[start..css.len()])
+    statement(mut sheet,buf.trim(),origin,stack,blocks)
+    opened
+}
+
+priv fn root_score(d: Declaration) -> u64 {
+    let score: u64 = if d.at_rules.len() == 0 { 1 } else { 0 }
+    for part in lower(d.selector).split(",") {
+        let k = before(before(before(part,"["),":where"),":is").trim()
+        if one_of(k," html :root :host * ") { return score+2 }
+    }
+    score
+}
+
+priv fn closing(s: str, start: u64) -> u64 {
+    let depth: u64 = 1
+    for i in start..s.len() {
+        if s.byte(i) == 40 { depth += 1 }
+        if s.byte(i) == 41 { depth -= 1 }
+        if depth == 0 { return i }
+    }
+    s.len()
+}
+
+priv fn first_var(s: str) -> str {
+    let pos = s.find("var(") catch { std.NotFound { .. } => return "" }
+    before(before(s[pos+4..s.len()].clone(),","),")").trim()
+}
+
+// Resolve nested fallbacks with bounded recursion and expansion.
+priv fn substitute(s: str, roots: Map<str,str>, seen: Vec<str>, mut budget: u64) -> str {
+    if seen.len() > 32 || budget == 0 { return "" }
+    let result = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let pos = s.find_from("var(",i) catch { std.NotFound { .. } => break }
+        let end = closing(s,pos+4)
+        if end == s.len() || budget == 0 { break }
+        budget -= 1
+        result.push(s[i..pos])
+        let args = s[pos+4..end].clone()
+        let key = before(args,",").trim()
+        let next = seen.clone()
+        next.push(key.clone())
+        if roots.get_view(key) is .Some(raw) && !seen.contains(key) {
+            result.push(substitute(raw,roots,next,mut budget))
+        } else if args.contains(",") {
+            let at = args.find(",") ?? 0
+            result.push(substitute(args[at+1..args.len()].trim(),roots,next,mut budget))
+        }
+        if result.len() > 1048576 { return "" }
+        i = end+1
+    }
+    result.push(s[i..s.len()])
+    result
+}
+
+priv fn expanded(s: str, roots: Map<str,str>) -> str {
+    let budget: u64 = 256
+    substitute(s,roots,[],mut budget)
+}
+
+priv fn paint_property(key: str) -> bool {
+    one_of(key," color background background-color background-image outline outline-color fill stroke text-decoration text-decoration-color box-shadow text-shadow caret-color accent-color column-rule column-rule-color border ") ||
+        (key.starts_with("border-") && !has_part(key,["width","radius","style","spacing","collapse"]))
+}
+
+priv fn paints(mut out: StyleMap, d: Declaration, roots: Map<str,str>) {
+    let written: Vec<Paint> = []
+    let read: Vec<Paint> = []
+    let s = d.value
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let c = s.byte(i)
+        i += 1
+        let key = ""
+        if c == 35 {
+            while i < s.len() && hex_digit(s.byte(i)) { i += 1 }
+        } else if alpha(c) {
+            while i < s.len() && alpha(s.byte(i)) { i += 1 }
+            let name = lower(s[start..i].clone())
+            if i < s.len() && s.byte(i) == 40 && one_of(name," var rgb rgba hsl hsla oklab oklch ") {
+                let end = closing(s,i+1)
+                if end >= s.len() { break }
+                let call = s[start..end+1].clone()
+                let prefix = before(call,"var(")
+                if !prefix.contains("/") && prefix.split(",").len() <= 3 { key = first_var(call) }
+                i = end+1
+            }
+        } else { continue }
+        let token = expanded(s[start..i].clone(),roots)
+        for color in colors_in(token) {
+            let paint = Paint { property:d.property.clone(),color:hex(color),alpha:color.alpha,selector:d.selector.clone(),origin:d.origin.clone(),variable:optional(key) }
+            if key.is_empty() { written.push(paint) } else { read.push(paint) }
+        }
+    }
+    for paint in written { out.colors.push(paint.clone()) }
+    for paint in read { out.colors.push(paint.clone()) }
+}
+
+priv fn add_font(mut out: StyleMap, d: Declaration, roots: Map<str,str>) {
+    let s = d.value.clone()
+    if d.property == "font" {
+        let at: u64 = 0
+        for word in std.text.split_whitespace(s) {
+            at = (s.find_from(word,at) ?? at)+word.len()
+            let size = before(word,"/")
+            if has_part(size,["px","em","%","pt","vw","vh","ch","ex"]) { break }
+        }
+        s = s[at..s.len()].trim()
+    }
+    let stack = expanded(s,roots).trim()
+    let family = unquote(before(stack,","))
+    if family.is_empty() || one_of(lower(family)," inherit initial unset revert revert-layer ") { return }
+    out.fonts.push(Font { family:family, selector:d.selector.clone(),origin:d.origin.clone(),stack:stack,variable:optional(first_var(s)) })
+}
+
+priv fn style_map(sheet: Sheet) -> StyleMap {
+    let out = StyleMap { imports:sheet.imports.clone() }
+    let index: Map<str,u64> = Map.new()
+    let scores: Map<str,u64> = Map.new()
+    let roots: Map<str,str> = Map.new()
+    for d in sheet.declarations {
+        if !d.property.starts_with("--") { continue }
+        let key = d.property
+        if !index.contains(key) {
+            index.insert(key.clone(),out.variables.len())
+            out.variables.push(Variable { name:key.clone() })
+        }
+        let id = index.get(key) ?? 0
+        out.variables[id].definitions.push(Definition { origin:d.origin.clone(),value:d.value.clone(),selector:d.selector.clone() })
+        let score = root_score(d)+1
+        if score > (scores.get(key) ?? 0) {
+            scores.insert(key.clone(),score)
+            roots.insert(key.clone(),d.value.clone())
+        }
+    }
+    for i in 0..out.variables.len() {
+        let raw = expanded(field(roots,out.variables[i].name),roots)
+        if raw.len() < 80 && parse_color(raw) is .Some(color) && color.alpha > 0.0 { out.variables[i].color = .Some(hex(color)) }
+    }
+    let face_index: Map<str,u64> = Map.new()
+    let faces: Vec<Map<str,str>> = []
+    for d in sheet.declarations {
+        let key = d.property
+        if key.starts_with("--") { continue }
+        let i: u64 = 0
+        while i < d.value.len() {
+            let pos = d.value.find_from("var(",i) catch { std.NotFound { .. } => break }
+            let name = first_var(d.value[pos..d.value.len()].clone())
+            if index.get_cloned(name) is .Some(j) { out.variables[j].uses += 1 }
+            i = pos+4
+        }
+        if d.selector == "@font-face" {
+            let id = "${d.block}"
+            let slot = face_index.get(id) ?? faces.len()
+            if slot == faces.len() {
+                face_index.insert(id,slot)
+                faces.push(Map.new())
+                faces[slot].insert("origin",d.origin.clone())
+            }
+            if key == "font-family" { faces[slot].insert("family",unquote(before(expanded(d.value,roots),","))) }
+            if key == "src" { faces[slot].insert("src",d.value.clone()) }
+            if one_of(key," font-weight font-style font-display ") { faces[slot].insert(key[5..key.len()].clone(),d.value.clone()) }
+            continue
+        }
+        let animated = false
+        for rule in d.at_rules { if lower(rule).starts_with("@keyframes") { animated = true } }
+        if animated { continue }
+        if out.colors.len() < 20000 && paint_property(key) { paints(mut out,d,roots) }
+        if out.fonts.len() < 5000 && (key == "font" || key == "font-family") { add_font(mut out,d,roots) }
+    }
+    for face in faces {
+        if !field(face,"family").is_empty() { out.font_faces.push(face.clone()) }
+    }
+    out
+}
+
+priv fn css_operation(src: str, opts: Options) -> str {
+    let sheet = Sheet {}
+    if opts.operation == "css" {
+        let _ = stylesheet(mut sheet,src,opts.origin,"",0)
+        return std.json.encode(sheet)
+    }
+    let sources = std.json.decode<Vec<Source>>(src) catch { std.json.Bad { .. } => return "null" }
+    // Distinct inline styles often share an origin. Allocate block IDs
+    // across the complete input, including empty and nested CSS blocks.
+    let opened: u64 = 0
+    for source in sources { opened = stylesheet(mut sheet,source.css,source.origin,source.element,opened) }
+    std.json.encode(style_map(sheet))
+}

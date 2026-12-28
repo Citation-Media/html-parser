@@ -1,0 +1,208 @@
+namespace htmlparser;
+
+// The same frame stack consumes the tape in the synchronous walk and
+// the records returned by Feed. A missed context cannot rewind a socket:
+// keep a parallel fallback only up to the first successful context match.
+pub struct Projection {
+    page: Page, options: Options, stack: Vec<Frame> = [],
+    output: ResultCursor = ResultCursor {},
+}
+
+pub struct Stream {
+    early_markdown: bool = false, md_drain: MarkdownDrain = MarkdownDrain {},
+    feed: htmltokens.Feed = htmltokens.Feed {},
+    views: Vec<Projection> = [], tape: Vec<u32> = [],
+    pending: str = "", text_kind: u32 = TEXT, text_start: u64 = 0, finished: bool = false, status: i32 = 0,
+    final: bool = false,
+}
+
+priv fn Stream.add(mut s: Stream, move opts: Options) {
+    let base = std.url.parse(opts.url) catch { std.Malformed { .. } => { s.status = -1; return } }
+    let p = Page { fragment:s.feed.cursor.initial, original:base.text.clone(), site:site_of(base.host), base:base }
+    s.status = prepare(mut p,opts)
+    s.views.push(Projection { page:p,options:opts })
+}
+
+pub fn stream(move options: Options, fragment: htmltokens.Space = .Html) -> Stream {
+    if options.operation == "markdownStream" { options.markdown = true }
+    let s = Stream {early_markdown:can_stream_markdown(options)}
+    s.feed.cursor.initial = fragment
+    s.feed.cursor.opaque_datalist = !options.repair_html
+    s.feed.cursor.repair_html = options.repair_html
+    if !options.context.is_empty() {
+        let fallback = options.clone()
+        fallback.context = ""
+        s.add(fallback)
+    }
+    s.add(options)
+    s
+}
+
+priv fn Stream.flush_text(mut s: Stream) {
+    for v in mut s.views {
+        if !s.pending.is_empty() { emit_piece(mut v,s.pending,s.text_kind,s.text_start) }
+        // Recovery decides whether this tag creates a real boundary.
+        if v.page.run.active && !v.options.repair_html {
+            finish_projection_run(mut v)
+        }
+    }
+    s.pending = ""
+}
+
+priv fn finish_projection_run(mut v: Projection) {
+    let scope = text_scope(v.stack)
+    finish_text_run(mut v.page,v.options,scope)
+}
+
+priv fn emit_declaration(mut v: Projection) {
+    declaration(mut v.page,v.options,v.stack)
+}
+
+priv fn emit_piece(mut v: Projection, raw: str, kind: u32, offset: u64, complete: bool = false) {
+    // A whole text node already has its final escaping context. A run
+    // started in an earlier chunk stays active through its last piece.
+    if !v.options.repair_html && !(complete && v.page.markdown_only) { v.page.run.active = true }
+    source_text(mut v.page,v.options,mut v.stack,raw,kind,offset)
+}
+
+priv fn emit_tag(mut v: Projection, src: str, base: u64, tape: [u32]) {
+    walk_batch(src,base,tape,v.options,mut v.page,mut v.stack)
+}
+
+priv fn finish_view(mut v: Projection) {
+    drain(mut v.page,v.options,mut v.stack)
+}
+
+priv fn Stream.piece(mut s: Stream, raw: str, last: bool) {
+    let v = s.views[0]
+    let n = v.stack.len()
+    // Long ignored scripts never need to be retained. Preserve a whole text
+    // node only for projections whose semantics depend on its boundaries.
+    if !v.page.adoption.events.is_empty() || !v.page.tables.levels.is_empty() || (reports(v.options) && table_parent(v.stack)) {
+        s.pending.push(raw)
+        return
+    }
+    if s.views.len() == 1 && !observes_text(v.page,v.options,v.stack) { return }
+    // Code is verbatim. Ordinary text may end in half of a CRLF or
+    // character reference. Use one boundary for every requested field.
+    let code = n > 0 && v.stack[n-1].info.raw && v.stack[n-1].tag != "title" &&
+        v.stack[n-1].space_kind == .Html && v.page.formatting.is_empty()
+    let old = s.pending.len()
+    let references = s.text_kind != htmltokens.CDATA && !code
+    if old == 0 && (last || code || (!raw.ends_with("\r") && (!references || !raw.contains("&")))) {
+        for projection in mut s.views { emit_piece(mut projection,raw,s.text_kind,s.text_start,last) }
+        return
+    }
+    s.pending.push(raw)
+    let nbytes = s.pending.len()
+    let cut = nbytes
+    if !last && nbytes > 0 {
+        if s.pending.byte(nbytes-1) == 13 { cut = nbytes-1 }
+        else if references {
+            // Scan new bytes only. A carried reference starts with '&'.
+            let at = nbytes
+            while at > old {
+                let c = s.pending.byte(at-1)
+                if c == 38 { cut = at-1; break }
+                if !alpha(c) && !(c >= 48 && c <= 57) && c != 35 { break }
+                at -= 1
+            }
+            if at == old && old > 0 && s.pending.byte(0) == 38 { cut = 0 }
+            if nbytes-cut > html.MAX_ENTITY_NAME_LEN+1 && s.pending.byte(cut+1) != 35 { cut = nbytes }
+        }
+    }
+    if nbytes-cut > 4194304 { s.status = -2; return }
+    if cut > 0 {
+        for projection in mut s.views { emit_piece(mut projection,s.pending[0..cut],s.text_kind,s.text_start) }
+        s.text_start += cut
+        s.pending = if cut < nbytes { s.pending[cut..nbytes].clone() } else { "" }
+    }
+}
+
+pub fn Stream.push(mut s: Stream, chunk: str, final: bool) {
+    if s.status != 0 || s.final { s.status = -1; return }
+    if s.views[0].options.source_locations || s.views[0].options.detailed_diagnostics {
+        for v in mut s.views { index_lines(mut v.page.source,chunk) }
+    }
+    s.feed.push(chunk,final)
+    while true {
+        s.tape.clear()
+        let .Some(t) = s.feed.next_records(mut s.tape,WORD_LIMIT) else { break }
+        if t.kind == TEXT || t.kind == htmltokens.CDATA {
+            if s.pending.is_empty() { s.text_start = s.feed.base+t.start }
+            s.text_kind = t.kind
+            s.piece(s.feed.src[t.start..t.end],final || t.end < s.feed.src.len() && s.feed.src.len()-t.end > 12)
+            if s.status != 0 { return }
+            continue
+        }
+        s.flush_text()
+        if t.kind == DECL {
+            let value = s.feed.src[t.start..t.end]
+            if value != "]]>" && value != "<![CDATA[" {
+                for projection in mut s.views { emit_declaration(mut projection) }
+            }
+            continue
+        }
+        if t.kind == htmltokens.INCOMPLETE {
+            for i in 0..s.views.len() {
+                if reports(s.views[i].options) {
+                    s.views[i].page.diagnostics.push(Diagnostic {code:"incomplete-tag",start_byte:s.feed.base+t.start,end_byte:s.feed.base+t.after})
+                }
+            }
+            continue
+        }
+        for projection in mut s.views { emit_tag(mut projection,s.feed.src,s.feed.base,s.tape.view_of()) }
+        if s.views.len() == 2 && s.views[1].page.found {
+            let kept = s.views.pop() catch { std.NotFound { .. } => return }
+            s.views.clear()
+            s.views.push(kept)
+        }
+    }
+    if s.feed.failed { s.status = -2; return }
+    if final {
+        s.flush_text()
+        s.views.truncate(1)
+        finish_view(mut s.views[0])
+        s.feed = htmltokens.Feed {}
+        s.final = true
+    }
+}
+
+priv fn next_output(mut v: Projection) -> str {
+    v.output.next(mut v.page,v.options)
+}
+
+pub fn Stream.next(mut s: Stream) -> Option<str> {
+    if !s.final || s.finished || s.status != 0 { return .None }
+    if s.views[0].options.operation == "markdownStream" { return .Some(s.take_markdown()) }
+    let chunk = next_output(mut s.views[0])
+    s.finished = s.views[0].output.finished
+    .Some(chunk)
+}
+
+// A text-only result needs no sorting or tree lookahead. Return escaped
+// contents as soon as available, withholding only the final optional space.
+pub fn Stream.text_only(s: Stream) -> bool {
+    let v = s.views[0]
+    let o = v.options
+    v.page.narrow && o.text && !o.links && !o.headings && !o.images && !o.markdown &&
+        !o.diagnostics && !o.selector_stats && o.operation == "parse"
+}
+
+pub fn Stream.take_text(mut s: Stream) -> str {
+    let out = std.mem.replace(mut s.views[0].page.text.content,"")
+    if out.ends_with(" ") {
+        s.views[0].page.text.content = " "
+        out = out[0..out.len()-1].clone()
+    }
+    if std.json.find_escape(out,0) < out.len() {
+        let quoted = std.json.encode(out)
+        out = quoted[1..quoted.len()-1].clone()
+    }
+    if s.final {
+        let n = s.views[0].page.text.length - if s.views[0].page.trailing { 1 } else { 0 }
+        out.push("\",\"length\":$n}}")
+        s.finished = true
+    }
+    out
+}

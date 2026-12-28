@@ -1,0 +1,88 @@
+namespace htmlparser;
+
+priv fn equivalent_tree(source: str) fails { std.NotFound } {
+    let url = "https://example.org/"
+    let ast = parse_ast(source,url) ?? fail std.NotFound {}
+    let tree = parse_tree(source) ?? fail std.NotFound {}
+    assert(tree.len() == ast.nodes.len())
+    let output = std.json.encode(tree.to_ast(url))
+    assert(output == std.json.encode(ast))
+    assert(output == execute(source,Options {url,operation:"astJson",ast:true}))
+}
+
+test "compact typed tree retains element boundaries, ordered attributes and decoded text" {
+    let source = "<P HREF='&copy=x' class=nav href='bad'>Hi &amp; 世界<BR/><p>Fin"
+    equivalent_tree(source)?
+    let tree = parse_tree(source) ?? fail std.NotFound {}
+    assert(tree.len() == 5 && tree.end(0) == 3 && tree.end(3) == 5)
+    assert(tree.tag(0) == "p" && tree.tag(1) == "" && tree.text(1) == "Hi & 世界")
+    assert(tree.attribute_count(0) == 2 && tree.attribute_name(0,0) == "href")
+    assert(tree.attribute_value(0,0) == "&copy=x" && tree.attribute_value(0,1) == "nav")
+    assert(tree.attribute_value(1,0) == "" && tree.end(5) == 5)
+}
+
+test "compact tree and rich AST preserve the same audit semantics" {
+    for s in [
+        "", "a<!-- gap -->b", "<P>1\r\n2<p>3<div id='a' ID='b'>4",
+        "<html><head><title>A &amp; B</title><p>start<h1>x</h2>y",
+        "<textarea>\n&amp;\u{0}</textarea><script>a < b && x</script><style>A\r\nB</style>",
+        "<dl><dt>A<dd>B<dt>C</dl><button>A<button>B</button>",
+        "<ul><li>one<li><p>two<li>three</ul><a href=x><a href=y>z",
+        "<select><option>one<optgroup><option>two</select><datalist><option>foo",
+        "<table><caption>T<tbody><tr><th>A<th>B<tr><td>C<td>D</table>",
+        "<svg><foreignObject><p>hello<br></p></foreignObject><path/></svg>",
+        "<svg><g><![CDATA[1 &amp; 2]]></g><title>abc<path/></title></svg>",
+        "<math><annotation-xml encoding='text/html'><p>1<br><p>2</annotation-xml></math>",
+        "<x foo='a\r\nb' a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8 i=9 j=10 k=11 l=12 A=13>\u{0}",
+        "<template><li>1<li>2</template></x><div/>b<incomplete",
+    ] { equivalent_tree(s)? }
+}
+
+test "direct JSON from compact ranges agrees with the general projection" {
+    let url = "https://example.org/canonical?q=%3C"
+    let opts = Options {url,operation:"astJson",ast:true}
+    for input in [
+        "", "x", "<P LANG=\"en\">a &amp; b <br><p id='2'>b",
+        "<svg><foreignObject><p>one</p><p>two</p></foreignObject><g/></svg>",
+        "<div x='a &amp; b' X='duplicate' checked title='☀'>\n\r\nα🍄\\\t\"\u{0}</div>",
+        "<section><a href='?x=1&amp;y=2'>A</a><script>x<y && y < z</script></section>",
+        "<table><tr><td>column<td><form><input type=checkbox></table>",
+    ] {
+        assert(compact_json(input,opts.url) == execute(input,opts))
+    }
+}
+
+test "normalization near a span end stays inside its text or attribute" {
+    let prefix = ""
+    for _ in 0..49 {
+        for value in ["&amp;", "\r", "\u{0}", "\r\n&amp;"] {
+            let item = "$prefix$value"
+            let src = "<p data-a='$item' data-b='$prefix'>$item<br>$prefix</p>"
+            equivalent_tree(src)?
+        }
+        prefix.push("w")
+    }
+}
+
+test "the compact JSON path is exclusive to a standalone audit tree" {
+    let source = "<main><a href='/a'>A</a><table><tr><td>12</table></main>"
+    let url = "https://example.org/"
+    for op in ["parse","astJson"] {
+        let o = Options {url:url.clone(),ast:true,operation:op.clone()}
+        assert(can_compact_json(o))
+        assert(run(source,std.json.encode(o)) == execute(source,o))
+    }
+    let rules: Map<str,str> = Map.new()
+    rules.insert("row","tr")
+    for o in [
+        Options {url:url.clone()}, Options {url:url.clone(),ast:true,markdown:true}, Options {url:url.clone(),ast:true,text:true},
+        Options {url:url.clone(),ast:true,diagnostics:true}, Options {url:url.clone(),ast:true,source_locations:true},
+        Options {url:url.clone(),ast:true,select:.Some(rules)}, Options {url:url.clone(),ast:true,markup:true},
+        Options {url:url.clone(),ast:true,implicit_tbody:true}, Options {url:url.clone(),ast:true,repair_html:true},
+        Options {url:url.clone(),ast:true,context:"main"}, Options {url:url.clone(),ast:true,head:true},
+        Options {url:url.clone(),ast:true,class_prefixes:.Some(["item-"])},
+    ] {
+        assert(!can_compact_json(o))
+        assert(run(source,std.json.encode(o)) == execute(source,o))
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "transport"
+    src: "."
+    caps: []
+    ffi: Ffi {
+      symbols: ["blood_yield","pump","parse","utf8","blood_alloc","memcpy"]
+      common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [Dep { name: "htmltokens" },Dep { name: "htmlparser" }]
+}

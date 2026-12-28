@@ -1,0 +1,131 @@
+namespace htmlparser;
+
+priv fn stream_md_check(html: str, opts: Options) fails { std.json.Bad } {
+    let source = opts.clone()
+    source.operation = "parse"
+    let expected = std.json.decode<Map<str,str>>(execute(html,source))?
+    let s = stream(opts.clone())
+    let out = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let next = i+std.text.scalar_len(html.byte(i))
+        s.push(html[i..next],false)
+        out.push(s.take_markdown())
+        i = next
+    }
+    s.push("",true)
+    out.push(s.take_markdown())
+    assert(s.status == 0)
+    assert(out == (expected.get("markdown") ?? ""))
+}
+
+test "incremental Markdown emits stable paragraphs and bounds long ordinary text" {
+    let s = stream(Options {url:"https://site.test/",operation:"markdownStream",markdown:true})
+    s.push("<p>first</p>",false)
+    assert(s.take_markdown() == "first")
+    let page = "some text "
+    for _ in 0..10 { page.push(page.clone()) }
+    let bytes: u64 = 0
+    for _ in 0..128 {
+        s.push(page,false)
+        bytes += s.take_markdown().len()
+        assert(s.pending.len() < 32 && s.views[0].page.md.len() < 32)
+    }
+    s.push("<p>last</p>",true)
+    let rest = s.take_markdown()
+    assert(bytes > 1000000 && rest.ends_with("\n\nlast"))
+}
+
+test "streamed Markdown preserves nested formatting entities whitespace and code fences" {
+    for content in [false,true] {
+        let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:content}
+        for html in [
+            "<main><h1> Hi </h1><p>a   b\r\nc­ d</p><p> next  <em>bold</em> end</p></main>",
+            "<em>   hi</em> <b> </b> <strong>雪 &amp; ☀</strong><em> </em>done",
+            "<script>ignored</script><p>A &amp;lt; &lt;i&gt; B &amp;#x3C; &amp;foo; C</p>",
+            "A\\B [x] C\\D &lt;tag attr=x&gt; α <a href='/x(1)'> link ] </a><a href='/y'>two</a>",
+            "<p> 𐍈 &nbsp; &#x1F98A;   x&amp;y</p>\n<ul><li>X<li>Y</ul>",
+            "<pre><code class=language-html>abc\r\n```\r\nx&lt;i&gt;</code></pre><code>`a`</code>",
+            "<table><tr><th>A|B<th>🦊<tr><td>one [two] | three<td>ok</table>",
+            "<details><summary>c &amp; d</summary><a href='/x?a=1&amp;b=2'>A</a></details>",
+            "<p>A<br><br><br>B</p><p> C</p><p>  </p><i></i>",
+            " &#32;a &#32;   &nbsp; z \r\n\r\n&nbsp; end ",
+        ] { stream_md_check(html,opts)? }
+    }
+}
+
+test "Markdown stream caps apply across chunks without splitting UTF-16 pairs" {
+    for cap in 1..16 {
+        let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:true,markdown_max_length:cap}
+        stream_md_check("<p>x🌳bc</p><p>🙂more</p>",opts)?
+    }
+}
+
+test "content-only cleanup keeps soft hyphens and mark whitespace until the decision is stable" {
+    let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:true}
+    for html in ["­<div>x", "­<em>    a", "<br><div>­</div>­", "<hr> <em>\r&amp;", "a ­<p>b</p>c <p>d", "A <b> &amp;lt;</b>", "X <em> \\[</em>", "a<pre>­  \r­\nx</pre>"] {
+        stream_md_check(html,opts)?
+    }
+}
+
+test "long nonreferences drain while exact Markdown references remain escaped" {
+    let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:true}
+    let s = stream(opts.clone())
+    s.push("A &amp;copy",false)
+    let out = s.take_markdown()
+    let run = "abc"
+    for _ in 0..10 { run.push(run.clone()) }
+    for _ in 0..32 {
+        s.push(run,false)
+        out.push(s.take_markdown())
+        assert(s.views[0].page.md_run.tail.len() <= html.MAX_ENTITY_NAME_LEN+1)
+    }
+    s.push(";",true)
+    out.push(s.take_markdown())
+    assert(out.starts_with("A &copy") && out.ends_with("abc;"))
+    assert(md_literal("&copy; &copyMore; &CounterClockwiseContourIntegral; &x;") == "\\&copy; &copyMore; \\&CounterClockwiseContourIntegral; &x;")
+    assert(md_literal("&nLt; &COPY; &Copy; &ampX; &NotEqualTilde;") == "\\&nLt; \\&COPY; &Copy; &ampX; \\&NotEqualTilde;")
+    assert(md_literal("&#1234567; &#00000001; &#x0000fe; &#x00000fe;") == "\\&#1234567; &#00000001; \\&#x0000fe; &#x00000fe;")
+    stream_md_check("A &amp;copyMore; &amp;CounterClockwiseContourIntegral; &amp;#00000001; end",opts)?
+    stream_md_check("&amp;nLt; &amp;NotEqualTilde; &amp;Copy; &amp;ampX; end",opts)?
+}
+
+test "whole and split Markdown nodes share escaping across long spans" {
+    let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true}
+    let wide = "München ☀ abcdefghi"
+    for _ in 0..5 { wide.push(wide.clone()) }
+    let parts = [
+        "<p>  A ",wide.clone()," ","$wide "," after</p>",
+        "<p>one\\",wide.clone()," [two]",wide.clone(),"\\</p>",
+        "<p>[",wide.clone(),"\\",wide.clone()," &am","p; end</p>",
+        "<p>$wide</p><em>last</em><p>the end</p>",
+    ]
+    let s = stream(opts.clone())
+    let out = ""
+    let html = ""
+    for part in parts {
+        html.push(part)
+        s.push(part,false)
+        out.push(s.take_markdown())
+    }
+    s.push("",true)
+    out.push(s.take_markdown())
+    assert(s.status == 0)
+    opts.operation = "parse"
+    let expected = std.json.decode<Map<str,str>>(execute(html,opts))?
+    assert(out == (expected.get("markdown") ?? ""))
+    assert(out.contains("after\n\none\\\\") && out.contains(" \\[two\\]"))
+}
+
+test "text and Markdown keep both fields regardless of the early text path" {
+    let opts = Options {url:"https://site.test/",operation:"parse",text:true,markdown:true}
+    let s = stream(opts.clone())
+    assert(!s.text_only() && !s.early_markdown)
+    s.push("<h2>Title</h2><p>one &am",false)
+    s.push("p; two</p>",true)
+    let out = ""
+    while s.next() is .Some(chunk) { out.push(chunk) }
+    assert(s.status == 0)
+    assert(out == execute("<h2>Title</h2><p>one &amp; two</p>",opts))
+    assert(out.contains("\"text\":") && out.contains("\"markdown\":"))
+}

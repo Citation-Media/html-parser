@@ -1,0 +1,140 @@
+namespace htmlparser;
+
+// Independent page fixtures for the Capo and validation behaviours exercised by
+// unjs/unhead v3.4.2, packages/unhead/test/unit/plugins/{capo,validate}.test.ts.
+// Exercise the scanner's JSON boundary, including the original element indices.
+@derive(std.Json)
+priv struct CheckedHead {
+    elements: Vec<HeadTag>,
+    issues: Vec<Issue>,
+}
+
+@derive(std.Json)
+priv struct CheckedHeadResult {
+    head: CheckedHead,
+}
+
+priv fn checked_head(markup: str, rules: str = "{}") -> CheckedHead fails { std.json.Bad } {
+    let source = "<head>$markup</head>"
+    let config = r#"{"url":"https://example.org/","head":true,"rules":"#
+    config.push(rules)
+    config.push("}")
+    let result = std.json.decode<CheckedHeadResult>(run(source,config))?
+    result.head
+}
+
+test "unhead: Capo keeps page order while distinguishing import maps, hints and scripts" {
+    let page = checked_head(r#"<meta http-equiv="content-security-policy" content="default-src 'self'"><meta charset=utf-8><meta name=viewport content="width=device-width"><base href="/docs/"><title>  A   guide  </title><link rel=preconnect href="https://cdn.example.org"><script type=importmap>{}</script><script type=module async src="/fast.js"></script><script>/*雪*/</script><style>body{}</style><link rel=modulepreload href="/lib.js"><script src="/app.js" defer></script><script type=module src="/lib.js"></script><script type=speculationrules>{}</script><script type="application/ld+json">{}</script><meta charset="">"#)?
+    let weights: [i64;16] = [-30,-20,-15,-10,10,20,25,30,50,60,70,80,80,90,100,100]
+    assert(page.elements.len() == weights.len())
+    for i in 0..weights.len() { assert(page.elements[i].weight == weights[i]) }
+    assert(page.elements[4].text == .Some("A guide"))
+    assert(page.elements[8].size == .Some(7))
+    assert(page.elements[8].text == .None)
+}
+
+test "unhead: viewport detects simultaneous zoom restrictions and preserves their source index" {
+    let page = checked_head(r#"<title>Map</title><meta name=description content=Route><meta name=viewport content="USER-SCALABLE = false; maximum-scale=1.5">"#)?
+    assert(page.issues.len() == 2)
+    for problem in page.issues {
+        assert(problem.rule == "viewport-user-scalable")
+        assert(problem.element == .Some(2))
+        assert(problem.severity == "info")
+    }
+    assert(page.issues[0].message.contains("user-scalable=no"))
+    assert(page.issues[1].message.contains("maximum-scale=1"))
+}
+
+test "unhead: viewport matches complete directive values only" {
+    let page = checked_head(r#"<title>Map</title><meta name=description content=Route><meta name=viewport content="user-scalable=normal, maximum-scale=10">"#)?
+    assert(page.issues.is_empty())
+}
+
+test "unhead: only the winning metadata values determine canonical and Open Graph diagnostics" {
+    let page = checked_head(r#"<title>Post</title><meta name=description content=Post><link rel=canonical href="/ignored"><meta property="og:url" content="/ignored"><meta property="og:title" content=Post><meta property="og:description" content=Post><link rel=canonical href="https://example.org/article"><meta property="og:url" content="https://example.org/preview">"#)?
+    assert(page.elements.len() == 8)
+    assert(page.issues.len() == 1)
+    assert(page.issues[0].rule == "canonical-og-url-mismatch")
+    assert(page.issues[0].element == .Some(7))
+    assert(page.issues[0].message.contains("https://example.org/article"))
+    assert(page.issues[0].message.contains("https://example.org/preview"))
+}
+
+test "unhead: Open Graph requires both image dimensions independently of page metadata" {
+    let src = r#"<title>Card</title><meta name=description content=Card><meta property="og:title" content=Card><meta property="og:description" content=Card><meta property="og:image" content="https://example.org/cover.jpg"><meta property="og:image:height" content=630>"#
+    let incomplete = checked_head(src)?
+    assert(incomplete.issues.len() == 1)
+    assert(incomplete.issues[0].rule == "og-image-missing-dimensions")
+    assert(incomplete.issues[0].element == .Some(4))
+    src.push(r#"<meta property="og:image:width" content=1200>"#)
+    let complete = checked_head(src)?
+    assert(complete.issues.is_empty())
+}
+
+test "unhead: noindex suppresses the description requirement but not the title requirement" {
+    let page = checked_head(r#"<meta name=ROBOTS content="noFollow, NOINDEX">"#)?
+    assert(page.issues.len() == 1)
+    assert(page.issues[0].rule == "missing-title")
+    assert(page.issues[0].element == .None)
+}
+
+test "unhead: preload limits configure page severity independently from font diagnostics" {
+    let src = r#"<title>Fonts</title><meta name=description content=Fonts><link rel=preload as=font href="/a.woff2" crossorigin><link rel=preload as=font href="/b.woff2">"#
+    let page = checked_head(src,r#"{"too-many-preloads":["info",{"max":1}]}"#)?
+    assert(page.issues.len() == 2)
+    assert(page.issues[0].rule == "preload-font-crossorigin")
+    assert(page.issues[0].element == .Some(3))
+    assert(page.issues[0].severity == "warn")
+    assert(page.issues[1].rule == "too-many-preloads")
+    assert(page.issues[1].element == .None)
+    assert(page.issues[1].severity == "info")
+    let at_limit = checked_head(src,r#"{"too-many-preloads":["info",{"max":2}],"preload-font-crossorigin":"off"}"#)?
+    assert(at_limit.issues.is_empty())
+}
+
+test "unhead: an empty final title and anonymous empty content produce separate warnings" {
+    let page = checked_head(r#"<title>Draft</title><meta name=description content=Summary><title>   </title><meta content="">"#)?
+    assert(page.issues.len() == 2)
+    assert(page.issues[0].rule == "empty-title")
+    assert(page.issues[0].element == .Some(2))
+    assert(page.issues[1].rule == "empty-meta-content")
+    assert(page.issues[1].element == .Some(3))
+    assert(page.issues[1].message == "Meta tag \"meta\" has empty content.")
+}
+
+test "unhead: charset position accepts an inclusive per-page limit" {
+    let source = r#"<meta name=viewport content="width=device-width"><title>Home</title><meta charset=utf-8><meta name=description content=Home>"#
+    let normal = checked_head(source)?
+    assert(normal.issues.is_empty())
+    let strict = checked_head(source,r#"{"charset-not-early":["info",{"maxPosition":2}]}"#)?
+    assert(strict.issues.len() == 1)
+    assert(strict.issues[0].rule == "charset-not-early")
+    assert(strict.issues[0].severity == "info")
+    assert(strict.issues[0].element == .Some(2))
+    assert(strict.issues[0].message.contains("position 3"))
+    assert(strict.issues[0].message.contains("first 2 tags"))
+}
+
+test "unhead: empty script sources do not get external script weights" {
+    let page = checked_head(r#"<script src=""></script><script defer src=""></script><script src="/sync.js"></script>"#)?
+    assert(page.elements.len() == 3)
+    assert(page.elements[0].weight == 100)
+    assert(page.elements[1].weight == 100)
+    assert(page.elements[2].weight == 50)
+}
+
+test "unhead: suggest a known meta name without guessing private namespaces" {
+    let page = checked_head(r#"<title>Article</title><meta name=description content=Summary><meta name="vendor:roobts" content=index><meta name=descripton content=Short>"#)?
+    assert(page.issues.len() == 1)
+    assert(page.issues[0].rule == "possible-typo")
+    assert(page.issues[0].element == .Some(3))
+    assert(page.issues[0].message.contains("Did you mean \"description\"?"))
+}
+
+test "unhead: only the synchronous classic script blocks rendering" {
+    let page = checked_head(r#"<title>Article</title><meta name=description content=Summary><script src="/a.js"></script><script async src="/b.js"></script><script defer src="/c.js"></script><script type=module src="/d.js"></script>"#)?
+    assert(page.issues.len() == 1)
+    assert(page.issues[0].rule == "render-blocking-script")
+    assert(page.issues[0].element == .Some(2))
+    assert(page.issues[0].message.contains("/a.js"))
+}

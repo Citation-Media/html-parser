@@ -1,0 +1,291 @@
+namespace htmlwalk;
+
+// Every event owns its strings. Ranges are half-open UTF-8 byte offsets.
+pub struct Attribute {
+    key: str, value: str, raw: str,
+}
+
+pub struct Event {
+    kind: str, tag: str = "", start_byte: u64, end_byte: u64,
+    name_start: u64 = 0, name_end: u64 = 0,
+    raw: str = "", value: str = "", attributes: Vec<Attribute> = [],
+    implicit: bool = false, unmatched: bool = false, depth: u64 = 0,
+}
+
+pub struct Walker {
+    ranges_only: bool = false,
+    max_depth: u64 = 1024, failed: bool = false, depth_exceeded: bool = false,
+    feed: htmltokens.Feed = htmltokens.Feed {}, stack: Vec<Frame> = [],
+    nearest: Map<str,u64> = Map.new(),
+    text: str = "", cdata: bool = false, text_start: u64 = 0, offset: u64 = 0,
+    pending: Option<Event> = .None, target: u64 = 0, empty: bool = false,
+    void_end: Option<u64> = .None,
+}
+
+// Take ownership of a complete source without copying it into the feed.
+// Keep the original in feed.src so the consumer can inspect selected ranges.
+pub fn ranges(move source: str) -> Walker {
+    Walker { ranges_only:true, feed:htmltokens.Feed { src:source, final:true } }
+}
+
+pub fn Walker.push(mut w: Walker, chunk: str, final: bool) {
+    if w.failed { return }
+    w.feed.push(chunk,final)
+    w.failed = w.feed.failed
+}
+
+priv fn among(tag: str, names: str) -> bool {
+    !tag.is_empty() && !tag.contains(" ") && names.contains(" $tag ")
+}
+
+priv fn void_element(tag: str) -> bool {
+    among(tag," area base br col embed hr img input keygen link meta param source track wbr ")
+}
+
+priv fn heading(tag: str) -> bool {
+    tag.len() == 2 && tag.byte(0) == 104 && tag.byte(1) >= 49 && tag.byte(1) <= 54
+}
+
+// Each scope stores one-based depths. A barrier clears the inherited
+// target. Popping restores the parent's snapshot without a backwards scan.
+@derive(Copy)
+pub struct Scope {
+    p: u32 = 0, li: u32 = 0, term: u32 = 0, a: u32 = 0,
+    option: u32 = 0, group: u32 = 0, cell: u32 = 0, row: u32 = 0,
+    section: u32 = 0, template: u32 = 0, foreign: bool = false,
+}
+
+pub struct Frame { tag: str, scope: Scope, previous: u64 }
+
+priv fn context(stack: Vec<Frame>, n: u64) -> Scope {
+    if n == 0 { Scope {} } else { stack[n-1].scope }
+}
+
+priv fn push_frame(mut w: Walker, tag: str) {
+    let n = w.stack.len()+1
+    let depth = n.to_u32()
+    let s = context(w.stack,n-1)
+    if tag == "template" { s = Scope { template:depth } }
+    else if tag == "svg" || tag == "math" { s.foreign = true }
+    else if tag == "table" { s = Scope { template:s.template, foreign:s.foreign } }
+    else if tag == "p" { s.p = depth }
+    else if tag == "li" { s.li = depth; s.p = 0 }
+    else if tag == "ol" || tag == "ul" { s.li = 0; s.p = 0 }
+    else if tag == "dl" { s.term = 0; s.p = 0 }
+    else if tag == "dt" || tag == "dd" { s.term = depth }
+    else if tag == "button" { s.p = 0 }
+    else if tag == "a" { s.a = depth }
+    else if tag == "select" { s.a = 0; s.option = 0; s.group = 0 }
+    else if tag == "option" { s.option = depth }
+    else if tag == "optgroup" { s.group = depth; s.option = 0 }
+    else if tag == "td" || tag == "th" { s.cell = depth; s.li = 0; s.p = 0 }
+    else if tag == "tr" { s.row = depth; s.cell = 0 }
+    else if among(tag," thead tbody tfoot ") { s.section = depth; s.row = 0; s.cell = 0 }
+    let previous = w.nearest.get_cloned(tag) ?? 0
+    w.nearest.insert(tag.clone(),n)
+    w.stack.push(Frame { tag:tag.clone(), scope:s, previous })
+}
+
+priv fn pop_frame(mut w: Walker) -> str {
+    let f = w.stack.pop() ?? return ""
+    if f.previous == 0 { let _ = w.nearest.remove(f.tag) }
+    else { w.nearest.insert(f.tag.clone(),f.previous) }
+    f.tag
+}
+
+priv fn implied(stack: Vec<Frame>, tag: str) -> u64 {
+    let n = stack.len()
+    if n == 0 { return 0 }
+    if stack[n-1].tag == "head" && !among(tag," title script style noscript base link meta template ") {
+        n -= 1
+    }
+    let s = context(stack,n)
+    if s.p > 0 && among(tag," address article aside blockquote center details dialog dir div dl dt dd fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main menu nav ol p pre search section summary table ul ") {
+        n = s.p.to_u64()-1
+        s = context(stack,n)
+    }
+    if tag == "li" && s.li > 0 { return s.li.to_u64()-1 }
+    if (tag == "dt" || tag == "dd") && s.term > 0 { return s.term.to_u64()-1 }
+    if tag == "a" && s.a > 0 { return s.a.to_u64()-1 }
+    if tag == "optgroup" && s.group > 0 { return s.group.to_u64()-1 }
+    if (tag == "option" || tag == "optgroup") && s.option > 0 { return s.option.to_u64()-1 }
+    if (tag == "td" || tag == "th") && s.cell > 0 { return s.cell.to_u64()-1 }
+    if tag == "tr" && s.row > 0 { return s.row.to_u64()-1 }
+    if s.section > 0 && among(tag," thead tbody tfoot ") { return s.section.to_u64()-1 }
+    if n > 0 && heading(tag) && heading(stack[n-1].tag) { return n-1 }
+    n
+}
+
+priv fn attributes(src: str, first: u64, end: u64) -> Vec<Attribute> {
+    let attrs: Vec<Attribute> = []
+    let i = first
+    while i < end {
+        i = htmltokens.skip_space(src,i)
+        if i >= end { break }
+        if src.byte(i) == 47 { i += 1; continue }
+        let a = htmltokens.read_attr(src,i)
+        let key = std.text.ascii_lower_str(src[a.key..a.end].clone())
+        let raw = src[a.first..a.last].clone()
+        let value = if raw.contains("&") { html.decode_entities_in(raw,.Attribute) } else { raw.clone() }
+        attrs.push(Attribute { key, raw, value })
+        i = a.after
+    }
+    attrs
+}
+
+priv fn stage(mut w: Walker, t: htmltokens.Token) {
+    let first = w.feed.begin
+    let e = Event {
+        kind:"declaration", raw:if w.ranges_only { "" } else { w.feed.src[first..t.after].clone() },
+        start_byte:w.feed.base+first, end_byte:w.feed.base+t.after,
+    }
+    w.target = w.stack.len()
+    w.empty = false
+    if t.kind == htmltokens.INCOMPLETE { e.kind = "incomplete" }
+    else if t.kind != htmltokens.DECL {
+        e.tag = std.text.ascii_lower_str(w.feed.src[t.start..t.end].clone())
+        e.name_start = w.feed.base+t.start
+        e.name_end = w.feed.base+t.end
+        if t.kind == htmltokens.CLOSE {
+            e.kind = "close"
+            let index = w.nearest.get_cloned(e.tag) ?? 0
+            e.unmatched = index == 0 || index < context(w.stack,w.target).template.to_u64()
+            if !e.unmatched { w.target = index }
+        } else {
+            e.kind = "open"
+            if !w.ranges_only { e.attributes = attributes(w.feed.src,t.end,t.after-1) }
+            w.target = implied(w.stack,e.tag)
+            // HTML ignores a slash on a non-void start tag. In foreign
+            // content a self-closing slash still closes the element.
+            let foreign = context(w.stack,w.target).foreign || e.tag == "svg" || e.tag == "math"
+            w.empty = void_element(e.tag) || (foreign && t.kind == htmltokens.EMPTY)
+            if w.empty { w.feed.cursor.raw = ""; w.feed.cursor.state = .Data }
+        }
+    }
+    w.pending = .Some(e)
+}
+
+priv fn synthetic_close(mut w: Walker, at: u64) -> Event {
+    let tag = pop_frame(mut w)
+    Event { kind:"close", tag, implicit:true, start_byte:at, end_byte:at, depth:w.stack.len() }
+}
+
+priv fn dispatch(mut w: Walker) -> Option<Event> {
+    let .Some(e) = std.mem.replace(mut w.pending,.None) else { return .None }
+    let n = w.stack.len()
+    if n > w.target {
+        let at = e.start_byte
+        w.pending = .Some(e)
+        return .Some(synthetic_close(mut w,at))
+    }
+    e.depth = n
+    if e.kind == "open" {
+        if n >= w.max_depth || n >= 4294967295 {
+            w.failed = true
+            w.depth_exceeded = true
+            return .None
+        }
+        if e.tag == "tr" && n > 0 && w.stack[n-1].tag == "table" {
+            let at = e.start_byte
+            push_frame(mut w,"tbody")
+            w.target += 1
+            w.pending = .Some(e)
+            return .Some(Event { kind:"open", tag:"tbody", implicit:true, start_byte:at, end_byte:at, depth:n })
+        }
+        push_frame(mut w,e.tag)
+        if w.empty { w.void_end = .Some(e.end_byte) }
+    }
+    if e.kind == "close" && !e.unmatched {
+        let _ = pop_frame(mut w)
+        e.depth = n-1
+    }
+    .Some(e)
+}
+
+// Delay text until markup or EOF. Very long runs use scalar-aligned blocks
+// with room for an unfinished character reference at the boundary.
+priv const TEXT_BLOCK: u64 = 65536
+
+priv fn decoded(stack: Vec<Frame>, move body: str) -> str {
+    let depth = stack.len()
+    if !body.contains("&") || (depth > 0 && among(stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ")) { return body }
+    html.decode_entities(body)
+}
+
+priv fn text_event(mut w: Walker) -> Event {
+    let first = w.offset
+    let end = w.text.len()
+    if end-first > TEXT_BLOCK {
+        end = w.text.floor_char_boundary(first+TEXT_BLOCK)
+        // Keep a CRLF pair in the same event, even when the LF was
+        // supplied by the next push.
+        if w.text.byte(end-1) == 13 && w.text.byte(end) == 10 { end -= 1 }
+        let i = end
+        while i > first {
+            i -= 1
+            let c = w.text.byte(i)
+            if c == 38 {
+                if i > first { end = i }
+                break
+            }
+            // Named references are shorter than 64 bytes. A numeric
+            // reference can have an arbitrary number of leading zeroes.
+            if end-i >= 64 && c != 35 && c != 88 && c != 120 && (c < 48 || c > 57) { break }
+            if c == 59 || c >= 128 || htmltokens.space(c) { break }
+        }
+    }
+    let start_byte = w.text_start+first
+    let end_byte = w.text_start+end
+    let depth = w.stack.len()
+    let body = if end == w.text.len() && first == 0 { std.mem.replace(mut w.text,"") }
+               else { w.text[first..end].clone() }
+    let raw = if w.ranges_only { "" } else { body.clone() }
+    let value = if w.cdata { body } else { decoded(w.stack,body) }
+    w.offset = end
+    if w.text.is_empty() || end == w.text.len() { w.text = ""; w.offset = 0 }
+    Event { kind:"text", raw, value, start_byte, end_byte, depth }
+}
+
+pub fn Walker.next(mut w: Walker) -> Option<Event> {
+    if w.failed { return .None }
+    if w.void_end is .Some(at) {
+        w.void_end = .None
+        return .Some(synthetic_close(mut w,at))
+    }
+    if w.pending.is_some() { return dispatch(mut w) }
+    while true {
+        if w.text.len()-w.offset > TEXT_BLOCK { return .Some(text_event(mut w)) }
+        if w.feed.next() is .Some(t) {
+            if t.kind == htmltokens.TEXT || t.kind == htmltokens.CDATA {
+                w.cdata = t.kind == htmltokens.CDATA
+                if w.ranges_only && w.feed.final && w.feed.base == 0 && w.text.is_empty() {
+                    // A complete source has an exact lexical end. Avoid
+                    // rebuilding it in blocks or splitting editable text.
+                    let body = w.feed.src[t.start..t.end].clone()
+                    let value = if w.cdata { body } else { decoded(w.stack,body) }
+                    return .Some(Event { kind:"text",start_byte:t.start,end_byte:t.end,value,depth:w.stack.len() })
+                }
+                if w.text.is_empty() { w.text_start = w.feed.base+t.start }
+                w.text.push(w.feed.src[t.start..t.end])
+                continue
+            }
+            stage(mut w,t)
+            if !w.text.is_empty() { return .Some(text_event(mut w)) }
+            return dispatch(mut w)
+        }
+        if w.feed.failed { w.failed = true; return .None }
+        if !w.feed.final {
+            if w.offset > 0 {
+                w.text = w.text[w.offset..w.text.len()].clone()
+                w.text_start += w.offset
+                w.offset = 0
+            }
+            return .None
+        }
+        if !w.text.is_empty() { return .Some(text_event(mut w)) }
+        if w.stack.is_empty() { return .None }
+        let end = w.feed.base+w.feed.src.len()
+        return .Some(synthetic_close(mut w,end))
+    }
+    .None
+}

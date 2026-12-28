@@ -1,0 +1,42 @@
+namespace astbench;
+
+@derive(std.Json)
+pub struct Measurement {
+    samples: Vec<u64> = [], checksum: u64 = 0, allocations: u64 = 0,
+}
+
+priv fn step(src: str, ast: htmlparser.Ast, config: str, opts: htmlparser.Options, mode: str) -> u64 {
+    if mode == "typed" {
+        let doc = htmlparser.parse_ast(src,opts.url) ?? return 0
+        return doc.nodes.len()
+    }
+    if mode == "reuse" { return htmlparser.extract_ast(ast,opts).len() }
+    htmlparser.run(src,config).len()
+}
+
+// One process per page. Repeated projections keep the typed tree alive.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 { return }
+        let src = std.sys.Fs.read_text(args[0])?
+        let n = std.num.parse_u64(args[1])?
+        let config = args[2]
+        let mode = args[3]
+        let opts = std.json.decode<htmlparser.Options>(config)?
+        let ast = htmlparser.parse_ast(src,opts.url) ?? return
+        if mode == "reuse" && htmlparser.extract_ast(ast,opts) != htmlparser.run(src,config) {
+            fail std.Malformed { at:0 }
+        }
+        let sample = Measurement {}
+        for _ in 0..3 { sample.checksum += step(src,ast,config,opts,mode) }
+        let before = std.perf.heap_allocs()
+        for _ in 0..9 {
+            let start = std.sys.Clock.now()
+            for _ in 0..n { sample.checksum += step(src,ast,config,opts,mode) }
+            sample.samples.push(std.sys.Clock.now()-start)
+        }
+        sample.allocations = std.perf.heap_allocs()-before
+        std.sys.Stdio.write_out(std.json.encode(sample))?
+    }
+}

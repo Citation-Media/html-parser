@@ -1,0 +1,6 @@
+{
+  "name": "html-parser-benchmark",
+  "compatibility_date": "2026-08-15",
+  "minify": true,
+  "send_metrics": false
+}

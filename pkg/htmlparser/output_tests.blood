@@ -1,0 +1,115 @@
+namespace htmlparser;
+
+priv fn check_fragments(src: str, opts: Options, min_chunks: u64) fails { std.Malformed } {
+    let base = std.url.parse(opts.url)?
+    let p = Page { original:base.text.clone(), site:site_of(base.host), base:base }
+    assert(prepare(mut p,opts) == 0)
+    assert(walk(src,opts,mut p))
+    let expected = execute(src,opts)
+    let cursor = ResultCursor {}
+    let actual = ""
+    let chunks: u64 = 0
+    while !cursor.finished {
+        let part = cursor.next(mut p,opts)
+        assert(!part.is_empty())
+        assert(part.len() <= RESULT_CHUNK)
+        actual.push(part)
+        chunks += 1
+        assert(actual.len() <= expected.len())
+    }
+    assert(actual == expected)
+    assert(chunks >= min_chunks)
+    assert(cursor.next(mut p,opts).is_empty())
+}
+
+test "incremental JSON matches every aggregate and empty projection" {
+    let src = r#"<html><head><title>Welcome</title><meta name="description" content="hello"><meta property="og:title" content="Hello"><link rel="stylesheet" href="theme.css"></head><body><main itemscope><h1 id="x" class="nav-a">A &amp; B</h1><p style="color: red">Hello </p><img src="/1"><iframe src="/frame"></iframe><a href="/a">A</a><a href="/b">B</a><a href="/b">B</a><form action="/submit"><input id="email"><label for="email">E-mail</label></form><style>body{color:red}</style><script src="/app.js"></script><script type="application/ld+json">{"@type":"Book"}</script><script id="__NEXT_DATA__">{"next":true}</script></main></body></html><p incomplete"#
+    let opts = std.json.decode<Options>(r#"{"url":"https://example.org/","origin":"https://example.org","markup":true,"diagnostics":true,"selectorStats":true,"ast":true,"links":true,"images":true,"resources":true,"meta":true,"headings":true,"styles":true,"classPrefixes":["nav-"],"text":true,"markdown":true,"positions":true,"ids":true,"forms":true,"select":{"empty":"aside","items":"h1,a"},"inlineCode":true,"head":true,"structuredData":true,"hydration":true}"#)?
+    check_fragments(src,opts,1)?
+    check_fragments("",opts,1)?
+    check_fragments("",Options { url:opts.url.clone() },1)?
+    opts.content_only = true
+    check_fragments(src,opts,1)?
+    opts.operation = "astJson"
+    check_fragments(src,opts,1)?
+    opts.inspect = true
+    opts.hidden = true
+    check_fragments(src,opts,1)?
+}
+
+test "long text, code and AST strings resume at escaped UTF-8 boundaries" {
+    let value = ""
+    for _ in 0..8000 { value.push("雪🦊\"\\\n\t") }
+    let html = "<main><p>$value </p><script>$value</script><script>next</script></main>"
+    let opts = Options { url:"https://example.org",text:true,markdown:true,inline_code:true,ast:true,max_length:500000 }
+    check_fragments(html,opts,10)?
+    opts.operation = "astJson"
+    check_fragments(html,opts,4)?
+}
+
+test "large arrays, selector groups and oversized records resume exactly once" {
+    let html = "<style id='theme'>"
+    for _ in 0..26000 { html.push("😀") }
+    html.push("</style><a href='/extra' title='")
+    for _ in 0..10500 { html.push("😀") }
+    html.push("'>More</a>")
+    for i in 0..850 { html.push("<a href='/page/$i' id='i$i'>Title $i</a>") }
+    let opts = std.json.decode<Options>(r#"{"url":"https://example.org/","select":{"links":"a","items":"a[id]","empty":"p"},"selectLimit":900,"links":true,"styles":true,"ids":true,"ast":true}"#)?
+    check_fragments(html,opts,10)?
+    opts.hidden = true
+    opts.inspect = true
+    check_fragments(html,opts,2)?
+}
+
+test "selector groups and counts keep declaration order across nested and empty matches" {
+    let opts = std.json.decode<Options>(r#"{"url":"https://example.org/","select":{"first":"b","missing":"aside","other":"main","last":"b"},"selectorStats":true,"selectLimit":1}"#)?
+    let src = "<main><b>one</b> two <b>three</b></main>"
+    let s = execute(src,opts)
+    assert(s.contains(r#""selectorStats":{"first":{"matched":2,"truncated":true},"missing":{"matched":0,"truncated":false},"other":{"matched":1,"truncated":false},"last":{"matched":2,"truncated":true}}"#))
+    assert(s.contains(r#""selected":{"first":[{"tag":"b","attributes":{},"text":"one"}],"missing":[],"other":[{"tag":"main","attributes":{},"text":"one two three"}],"last":[{"tag":"b","attributes":{},"text":"one"}]}"#))
+    check_fragments(src,opts,1)?
+}
+
+test "long selections cap live memory and match final Unicode cleanup across nested captures" {
+    let opts = std.json.decode<Options>(r#"{"url":"https://example.org/","select":{"row":"main, p"}}"#)?
+    for part in ["🍎雪 a   b\t"," \t­​  \n","  "," x ","a  ","雪🦊", "a "] {
+        let block = part.clone()
+        for _ in 0..11 { block.push(block.clone()) }
+        for tail in ["<i>fin</i>","<i>fin</i> ", ""] {
+            let s = stream(opts.clone())
+            s.push("<main><p>",false)
+            let all = ""
+            for _ in 0..7 {
+                s.push(block,false)
+                all.push(block)
+                assert(s.views[0].stack[0].selected_text.len() <= 24576)
+                assert(s.views[0].stack[1].selected_text.len() <= 24576)
+            }
+            s.push(tail,true)
+            if !tail.is_empty() { all.push(if tail.ends_with(" ") { "fin " } else { "fin" }) }
+            let expected = limit(clean(all),2000)
+            let matches = s.views[0].page.selected[0].items
+            assert(matches.len() == 2 && matches[0].text == expected && matches[1].text == expected)
+        }
+    }
+}
+
+test "link counts sort descending with stable ties through every byte" {
+    let edge = [1u64,255u64,256u64,257u64,65535u64,65536u64,4294967297u64,std.u64.MAX]
+    for n in [0u64,1u64,2u64,5u64,55u64,5000u64] {
+        for varied in [false,true] {
+            let links: Vec<Link> = []
+            for i in 0..n {
+                let v = (i*i+44*i+373)%123
+                let count = if varied { edge[v%edge.len()] } else { v+1 }
+                links.push(Link {url:"https://site.test/$i",text:"$i",kind:"internal",resource:false,count})
+            }
+            let copy = links.clone()
+            copy.sort_by { a,b => b.count.cmp(a.count) }
+            sort_links(mut links)
+            for i in 0..n { assert(links[i].url == copy[i].url) }
+            sort_links(mut links)
+            for i in 0..n { assert(links[i].url == copy[i].url) }
+        }
+    }
+}

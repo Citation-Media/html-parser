@@ -1,0 +1,850 @@
+namespace htmlparser;
+
+@derive(Copy,std.Eq)
+priv enum TextSource { Html, Cdata, Ast }
+
+priv fn text_event(mut p: Page, opts: Options, mut stack: Vec<Frame>, source: TextSource, raw: str) {
+    let decoded = source != .Html
+    if !decoded && !p.formatting.is_empty() { resume_formatting(mut p,opts,mut stack,"") }
+    let n = stack.len()
+    let scope = if n > 0 { stack[n-1].scope } else { Scope { collecting:opts.context.is_empty() } }
+    if scope.capture_depth == 0 && !opts.ast && !opts.text && !opts.markdown && !opts.positions { return }
+    // Ignored end tags and foster parenting can join separate source
+    // spans into one repaired text node. Stored AST nodes already have
+    // their final boundaries.
+    if opts.repair_html && source != .Ast { p.run.active = true }
+    let script_text = n > 0 && stack[n-1].tag == "script"
+    let style_text = n > 0 && stack[n-1].tag == "style"
+    let code = script_text || style_text || (n > 0 && stack[n-1].tag == "noscript")
+    let literal = n > 0 && stack[n-1].info.text_mode && stack[n-1].space_kind == .Html
+    if !decoded && (literal || opts.repair_html) && raw.contains("\u{0}") {
+        // Decode references before dropping nulls. Joining both sides
+        // earlier could accidentally build a new character reference.
+        let foreign = if n > 0 { stack[n-1].space_kind } else { p.fragment }
+        if literal || htmltokens.in_foreign(foreign) {
+            text_event(mut p,opts,mut stack,.Html,raw.replace("\u{0}","�"))
+        } else {
+            let cleaned = html.decode_entities(raw.replace("\r\n","\n").replace("\r","\n")).replace("\u{0}","")
+            if !cleaned.is_empty() { decoded_text(mut p,opts,mut stack,scope,code,cleaned) }
+        }
+        return
+    }
+    if !decoded && !code && raw.contains("\r") {
+        text_event(mut p,opts,mut stack,.Html,raw.replace("\r\n","\n").replace("\r","\n"))
+        return
+    }
+    if !decoded && !code && raw.contains("&") && !(n > 0 && one_of(stack[n-1].tag," iframe xmp plaintext noembed noframes ")) {
+        decoded_text(mut p,opts,mut stack,scope,code,html.decode_entities(raw))
+    } else {
+        decoded_text(mut p,opts,mut stack,scope,code,raw)
+    }
+}
+
+priv fn decoded_text(mut p: Page, opts: Options, mut stack: Vec<Frame>, scope: Scope, code: bool, text: str) {
+    if p.strip_lf {
+        p.strip_lf = false
+        if text.starts_with("\n") {
+            if text.len() > 1 { decoded_text(mut p,opts,mut stack,scope,code,text[1..text.len()]) }
+            return
+        }
+    }
+    let n = stack.len()
+    if opts.ast {
+        if (p.run.joined || opts.repair_html || p.merge_foster) && p.last_text && !p.nodes.is_empty() {
+            let i = p.nodes.len()-1
+            let old = std.mem.replace(mut p.nodes[i].value,.None) ?? ""
+            old.push(text)
+            p.nodes[i].value = .Some(old)
+        } else {
+            let saved = if text.len() <= 23 { "" } else { std.text.with_capacity(text.len()) }
+            saved.push(text)
+            p.nodes.push(Node { kind:"text",value:.Some(saved) })
+        }
+        p.last_text = true
+        p.run.joined = p.run.active
+    }
+    if opts.markdown {
+        if p.run.active { markdown_run(mut p,opts,scope,text,false) }
+        else { md_text(mut p,opts,scope,text) }
+        if p.markdown_only { return }
+    }
+    let measure = opts.positions && !scope.skipped && !scope.navigation
+    let visible = opts.text && scope.collecting && !scope.invisible
+    if measure || visible {
+        if text.len() >= 128 && unchanged_text(text,false) {
+            if measure { measure_piece(mut p,text) }
+            if visible { add_text(mut p,text,opts.max_length) }
+        } else {
+            let piece = collapse(text)
+            if measure { measure_piece(mut p,piece) }
+            if visible { add_text(mut p,piece,opts.max_length) }
+        }
+    }
+    let depth = scope.capture_depth
+    while depth > 0 {
+        let i = depth-1
+        depth = stack[i].previous_capture
+        if !scope.invisible && !stack[i].selected.is_empty() { capture_selection(mut stack[i],text) }
+        if !stack[i].capture { continue }
+        if i+1 == n && code {
+            capture_raw(mut stack[i],text)
+        } else if i+1 == n && stack[i].tag == "title" {
+            stack[i].text.push(text)
+        } else if (stack[i].tag == "a" || stack[i].info.heading) && !code {
+            stack[i].text.push(text)
+        } else if !scope.invisible && !(stack[i].tag == "label" && scope.in_field) {
+            stack[i].text.push(text)
+        }
+    }
+}
+
+priv fn is_heading(name: str) -> bool {
+    name.len() == 2 && name.byte(0) == 104 && name.byte(1) >= 49 && name.byte(1) <= 54
+}
+
+priv fn enter(mut p: Page, opts: Options, mut stack: Vec<Frame>, mut f: Frame) {
+    if !p.settled { read_base(mut p,f.tag,f.attrs,f.scope.head,opts.markdown) }
+    if opts.markdown { md_tag(mut p,opts,f,true) }
+    if p.markdown_only { return }
+    let has_attrs = !f.attrs.entries.is_empty()
+    if opts.text && f.info.block { p.at_block = true }
+    if opts.markup && has_attrs {
+        p.markup.microdata = p.markup.microdata || f.attrs.contains("itemscope") || f.attrs.contains("itemtype")
+        p.markup.rdfa = p.markup.rdfa || f.attrs.contains("typeof") || f.attrs.contains("vocab")
+    }
+    if opts.ids && has_attrs {
+        for key in ["id","name"] {
+            if key == "name" && f.tag != "a" { continue }
+            let v = attr(f.attrs,key)
+            if !v.is_empty() && p.ids.len() < 5000 { let _ = p.ids.insert(v) }
+        }
+    }
+    if opts.class_prefixes is .Some(prefixes) && f.scope.collecting && f.attrs.contains("class") {
+        let classes = std.text.split_whitespace(attr(f.attrs,"class"))
+        for prefix in prefixes {
+            for name in classes {
+                if name.starts_with(prefix) {
+                    let count = p.classes.get(prefix) ?? 0
+                    p.classes.insert(prefix.clone(),count+1)
+                    break
+                }
+            }
+        }
+    }
+    if opts.resources && (f.info.media || f.tag == "script" || f.tag == "link" || f.tag == "iframe") { resource(mut p,f.tag,f.attrs,f.scope.head,f.info.media) }
+    if opts.meta && has_attrs { metadata(mut p,f.tag,f.attrs) }
+    if opts.styles && has_attrs { styles(mut p,f.tag,f.attrs) }
+    if opts.inline_code && (has_attrs || f.tag == "style") { inline_attrs(mut p,f.tag,f.attrs) }
+    if opts.hydration {
+        if has_attrs && !p.angular && f.attrs.contains("ng-version") { p.angular = true }
+        if f.tag == "astro-island" { island(mut p,opts,f) }
+    }
+    if f.tag == "img" {
+        if opts.images && f.scope.collecting { image(mut p,opts,f) }
+        if opts.positions && !f.scope.skipped { p.pictures += 1 }
+    }
+    if opts.forms && (f.tag == "form" || f.info.field) { open_form(mut p,opts,mut f,mut stack) }
+    let raw = f.info.raw && ((opts.head && f.scope.head && !f.scope.svg) || (f.tag == "style" && opts.styles) ||
+        (f.tag == "title" && opts.meta) ||
+        (f.tag == "script" && (opts.structured_data || opts.inline_code || opts.hydration)))
+    if raw && f.tag != "title" { f.raw = raw_capture(p,opts,f) }
+    f.capture = raw ||
+        (opts.forms && (f.tag == "button" || f.tag == "label")) ||
+        (f.scope.collecting && ((opts.links && f.tag == "a") || (opts.headings && f.info.heading && p.headings.len() < 200)))
+}
+
+priv fn recycle_attrs(mut p: Page, move entries: Vec<Attribute>) {
+    if entries.is_empty() || entries.len() >= INDEX_AT || p.reusable_attrs.len() >= 8 { return }
+    entries.clear()
+    p.reusable_attrs.push(entries)
+}
+
+// Render the top frame in place. Most tags only have to release
+// their owned data, so avoid returning the whole frame from Vec.pop.
+priv fn close_top(mut p: Page, opts: Options, mut stack: Vec<Frame>) {
+    let n = stack.len()-1
+    leave(mut p,opts,mut stack[n])
+    stack.truncate(n)
+}
+
+priv fn leave(mut p: Page, opts: Options, mut f: Frame) {
+    if p.run.active { finish_text_run(mut p,opts,f.scope) }
+    p.last_text = false
+    if opts.markdown { md_tag(mut p,opts,f,false) }
+    if p.markdown_only {
+        recycle_attrs(mut p,std.mem.replace(mut f.attrs.entries,[]))
+        return
+    }
+    if opts.text && f.info.block { p.at_block = true }
+    if opts.head && f.scope.head && !f.scope.svg && f.info.head_element {
+        p.head.push(head_tag(f))
+    }
+    if f.tag == "script" && f.capture { script(mut p,f) }
+    if f.tag == "style" && opts.styles && p.styles.blocks.len() < 200 {
+        p.styles.blocks.push(StyleBlock { css:limit(f.text,STYLE_LIMIT), id:optional(attr(f.attrs,"id")) })
+    }
+    if opts.meta && f.tag == "title" && !f.scope.svg && !p.meta.contains("title") {
+        p.meta.insert("title",clean(f.text))
+    }
+    if f.scope.collecting {
+        if f.tag == "a" && opts.links { add_link(mut p,opts,f) }
+        if opts.headings && f.info.heading {
+            let level = f.tag.byte(1).to_u64()-48
+            p.counts[level-1] += 1
+            if p.headings.len() < 200 {
+                let title = clean(f.text)
+                if !title.is_empty() {
+                    p.headings.push(Heading { level:level, text:title, hidden:marked(opts,f.scope) })
+                }
+            }
+        }
+    }
+    if opts.forms { close_form(mut p,f) }
+    if !f.selected.is_empty() {
+        let summary = if f.selected_done { std.mem.replace(mut f.selected_text,"") } else { limit(clean(f.selected_text),2000) }
+        for selection in f.selected {
+            let (group,index) = selection
+            p.selected[group].items[index].text = summary.clone()
+        }
+    }
+    if opts.ast {
+        // After the last consumer, transfer the owned tag and ordered
+        // attributes directly into the slot reserved on entry.
+        let end = p.nodes.len()
+        let i = f.boundary
+        p.nodes[i] = Node { kind:"element", tag:std.mem.replace(mut f.tag,""),
+            attributes:std.mem.replace(mut f.attrs.entries,[]),end:.Some(end) }
+    } else { recycle_attrs(mut p,std.mem.replace(mut f.attrs.entries,[])) }
+}
+
+priv fn close_until(mut p: Page, opts: Options, mut stack: Vec<Frame>, depth: u64) {
+    // A fostered run is replayed before its table. The table still
+    // separates it from the surrounding open elements.
+    if depth < p.foster_floor { return }
+    if opts.repair_html && (stack.len() > depth+1 || !p.formatting.is_empty()) { remember_formatting(mut p,stack,depth) }
+    // A crossed form end drops the form from the HTML stack, but
+    // the open descendants still belong to its subtree. Finalize it
+    // as soon as the last of those descendants finishes.
+    while stack.len() > depth || (opts.repair_html && stack.len() > p.foster_floor && stack[stack.len()-1].released_form) {
+        close_top(mut p,opts,mut stack)
+    }
+}
+
+priv fn close_to(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str, boundaries: str) {
+    let i = stack.len()
+    let heading = is_heading(tag)
+    while i > p.foster_floor {
+        i -= 1
+        let current = stack[i].tag
+        if opts.repair_html && tag == "template" && stack[i].space_kind != .Html { continue }
+        if current == tag || (heading && stack[i].info.heading) {
+            close_until(mut p,opts,mut stack,i)
+            return
+        }
+        if opts.repair_html && !table_part(tag) && tag != "table" && tag != "template" && tag != "svg" && tag != "math" && scope_boundary(stack[i]) { break }
+        if current == "template" || (!boundaries.is_empty() && one_of(current,boundaries)) { break }
+    }
+}
+
+priv fn close_group(mut p: Page, opts: Options, mut stack: Vec<Frame>, group: str, boundary: str) {
+    let i = stack.len()
+    while i > p.foster_floor {
+        i -= 1
+        let tag = stack[i].tag
+        if tag == "template" || tag == boundary { break }
+        if one_of(tag,group) {
+            close_until(mut p,opts,mut stack,i)
+            return
+        }
+    }
+}
+
+priv fn implied(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str, info: TagInfo, name_start: u64) {
+    let n = stack.len()
+    if n == 0 { return }
+    if stack[n-1].scope.head && !info.head_element && tag != "template" {
+        close_to(mut p,opts,mut stack,"head","")
+    }
+    if stack.is_empty() { return }
+    let open = stack[stack.len()-1].scope.open
+    if open & IN_P != 0 && (info.closes_p || (opts.repair_html && one_of(tag," hgroup listing xmp plaintext "))) {
+        close_to(mut p,opts,mut stack,"p",if opts.repair_html { " button table th td applet caption marquee object " } else { " li ul ol dl button table th td " })
+    }
+    if info.group_end {
+        if tag == "dt" || tag == "dd" {
+            close_group(mut p,opts,mut stack," dt dd ","dl")
+        } else if tag == "button" {
+            if opts.repair_html || reports(opts) {
+                let i = stack.len()
+                while i > p.foster_floor {
+                    i -= 1
+                    if stack[i].tag == "button" {
+                        if reports(opts) { report_source(mut p,"nested-button",name_start,tag.len()) }
+                        if opts.repair_html { close_until(mut p,opts,mut stack,i) }
+                        break
+                    }
+                    if one_of(stack[i].tag," template table td th object marquee applet caption html ") { break }
+                }
+            }
+        } else if tag == "optgroup" {
+            if open & IN_OPTION != 0 { close_to(mut p,opts,mut stack,"option"," select ") }
+            close_to(mut p,opts,mut stack,"optgroup"," select ")
+        } else {
+            close_group(mut p,opts,mut stack," thead tbody tfoot caption colgroup ","table")
+            if open & IN_TR != 0 { close_to(mut p,opts,mut stack,"tr"," table ") }
+        }
+    }
+    if info.opens & open != 0 {
+        if info.opens == IN_LI { close_to(mut p,opts,mut stack,tag," ul ol table td th ") }
+        else if info.opens == IN_A || info.opens == IN_TR || (info.opens == IN_OPTION &&
+            (!opts.repair_html || (!stack.is_empty() && stack[stack.len()-1].tag == "option"))) {
+            close_to(mut p,opts,mut stack,tag," table select ")
+        }
+    }
+    if info.opens == IN_TH || info.opens == IN_TD {
+        if open & IN_TD != 0 { close_to(mut p,opts,mut stack,"td"," tr table ") }
+        if open & IN_TH != 0 { close_to(mut p,opts,mut stack,"th"," tr table ") }
+    }
+    if info.heading && stack.len() > p.foster_floor && stack[stack.len()-1].info.heading {
+        close_top(mut p,opts,mut stack)
+    }
+}
+
+priv fn walk(src: str, opts: Options, mut p: Page, wire: [u8] = []) -> bool {
+    let input: [u8] = src
+    if !wire.is_empty() { input = wire }
+    if opts.detailed_diagnostics || opts.source_locations { index_lines(mut p.source,input) }
+    if opts.ast { p.nodes = Vec.with_capacity<Node>(std.num.min(input.len()/16,32768)) }
+    let stack: Vec<Frame> = []
+    let cursor = htmltokens.Cursor { initial:p.fragment, opaque_datalist:!opts.repair_html, diagnostics:reports(opts), repair_html:opts.repair_html }
+    let tokens = Vec.with_capacity<u32>(std.num.min(input.len()/2+64,8192))
+    let budget = WORD_LIMIT
+    while cursor.at < input.len() {
+        tokens.clear()
+        if !cursor.batch(input,mut tokens,opts.repair_html,budget,8192) { return false }
+        budget -= tokens.len()
+        walk_batch(src,0,tokens.view_of(),opts,mut p,mut stack,wire)
+    }
+    drain(mut p,opts,mut stack)
+    true
+}
+
+// The synchronous Wasm adapter already supplies UTF-8 bytes from TextEncoder.
+// Tokenize them directly. Materialize only names, requested attributes,
+// and observed text runs. Native and streaming calls retain borrowed text.
+priv fn slice_value(src: str, wire: [u8], start: u64, stop: u64) -> str {
+    if wire.is_empty() { return src[start..stop].clone() }
+    std.text.from_utf8_lossy(wire[start..stop])
+}
+
+priv fn observes_text(p: Page, opts: Options, stack: Vec<Frame>) -> bool {
+    if opts.ast || !p.adoption.events.is_empty() || !p.tables.levels.is_empty() || !p.formatting.is_empty() ||
+       (reports(opts) && table_parent(stack)) { return true }
+    if stack.is_empty() {
+        return opts.text || opts.positions || (opts.markdown && (opts.repair_html || md_visible(Scope {},opts)))
+    }
+    let top = stack[stack.len()-1]
+    if top.scope.capture_depth > 0 { return true }
+    // Position estimates and rendered text have distinct visibility rules.
+    // In particular, stray head text participates in the source layout,
+    // while scripts, styles and navigation need no layout text.
+    (opts.positions && !top.scope.skipped && !top.scope.navigation) ||
+        (!top.scope.invisible && (opts.text || (opts.markdown && (opts.repair_html || md_visible(top.scope,opts)))))
+}
+
+// Plain Markdown only reads destinations, alt text and list numbering.
+// Keep namespace transitions and the document base for every projection.
+priv fn projected_attrs(tag: str, opts: Options) -> bool {
+    match tag {
+        "base" | "font" | "annotation-xml" => true
+        "a" => opts.links || opts.markdown
+        "img" => opts.images || opts.markdown
+        "li" | "ol" | "ul" => opts.markdown
+        _ => false
+    }
+}
+
+// Even on a projected element, avoid copying large srcset, data-* or
+// tracking attributes when only the link or Markdown is requested.
+priv fn reads_attribute(tag: str, key: str, opts: Options) -> bool {
+    match tag {
+        "a" => key == "href" || (opts.links && (key == "aria-label" || key == "rel" || key == "target"))
+        "img" => opts.images || key == "src" || key == "alt"
+        "li" => key == "value"
+        "ol" | "ul" => key == "start"
+        _ => true
+    }
+}
+
+priv fn decoded_attribute(move raw_attr: str) -> str {
+    if std.bytes.find_byte2(raw_attr,0,raw_attr.len(),0,13) < raw_attr.len() {
+        raw_attr = raw_attr.replace("\u{0}","�").replace("\r\n","\n").replace("\r","\n")
+    }
+    if raw_attr.contains("&") { html.decode_entities_in(raw_attr,.Attribute) } else { raw_attr }
+}
+
+priv fn walk_batch(src: str, base: u64, tokens: [u32], opts: Options, mut p: Page, mut stack: Vec<Frame>, wire: [u8] = []) {
+    let input: [u8] = src
+    if !wire.is_empty() { input = wire }
+    // Even a small audit or repair projection can need attributes on
+    // unrelated tags (e.g. input[type=hidden] immediately inside a table).
+    let ordinary_html = !opts.repair_html && !opts.fragment_html && !reports(opts)
+    let project = p.narrow && ordinary_html
+    let i: u64 = 0
+    while i < tokens.len() {
+        let kind = tokens[i]
+        let start = tokens[i+1].to_u64()
+        let stop = tokens[i+2].to_u64()
+        let count = tokens[i+3].to_u64()
+        i += 4
+        if kind == htmltokens.INCOMPLETE {
+            p.diagnostics.push(Diagnostic { code:"incomplete-tag", start_byte:base+start, end_byte:base+stop })
+            continue
+        }
+        if kind == TEXT || kind == htmltokens.CDATA {
+            if !observes_text(p,opts,stack) { continue }
+            if wire.is_empty() { source_text(mut p,opts,mut stack,src[start..stop],kind,base+start) }
+            else { source_text(mut p,opts,mut stack,std.text.from_utf8_lossy(wire[start..stop]),kind,base+start) }
+            continue
+        }
+        if kind == DECL {
+            if stop-start != 3 && stop-start != 9 { declaration(mut p,opts,stack); continue }
+            let value = slice_value(src,wire,start,stop)
+            if value != "]]>" && value != "<![CDATA[" { declaration(mut p,opts,stack) }
+            continue
+        }
+        // A matching end in the audit tree needs no attribute buffer,
+        // name allocation or scope search. Detailed audits still see
+        // every end tag in the source, independently of the tree.
+        if kind == CLOSE && !opts.repair_html && !opts.detailed_diagnostics && !stack.is_empty() &&
+           std.bytes.eq(input[start..stop],stack[stack.len()-1].tag) {
+            i += count*4
+            close_top(mut p,opts,mut stack)
+            continue
+        }
+        // The tag key proves every byte of a known lowercase name.
+        // Reuse its ASCII spelling and flags rather than validating the
+        // UTF-8, scanning for capitals and hashing the same name again.
+        let ordinary = ordinary_html && kind != CLOSE
+        let slot = if ordinary { find_tag(input[start..stop]) } else { TAG_KEYS.len() }
+        let name = if slot < TAG_KEYS.len() { known_tag(slot) } else { normalized_name(slice_value(src,wire,start,stop)) }
+        if kind == CLOSE {
+            if opts.detailed_diagnostics { audit_close(mut p,name,base+start) }
+            i += count*4
+            count = 0
+        }
+        // Narrow projections only need attributes on possible result tags.
+        if count > 0 && project && !projected_attrs(name,opts) {
+            i += count*4
+            count = 0
+        }
+        let a = Attrs {}
+        let locations: Vec<SourceAttribute> = []
+        let id_start: u64 = 0
+        let id_stop: u64 = 0
+        for _ in 0..count {
+            let key = normalized_name(slice_value(src,wire,tokens[i].to_u64(),tokens[i+1].to_u64()))
+            if project && !reads_attribute(name,key,opts) {
+                i += 4
+                continue
+            }
+            if opts.source_locations { locations.push(source_attribute(input,base,tokens,i,key)) }
+            if a.entries.is_empty() {
+                // Claim a buffer only for the first retained attribute.
+                // A filtered list item or anchor may keep none at all.
+                // A long source attribute list can still project to a
+                // single href. Start with a recyclable buffer in that case.
+                let hint = if project { std.num.min(count,INDEX_AT-1) } else { count }
+                a.entries = if hint < INDEX_AT && !p.reusable_attrs.is_empty() {
+                    p.reusable_attrs.pop() ?? []
+                } else { Vec.with_capacity<Attribute>(std.num.min(hint,64)) }
+            } else if a.contains(key) {
+                if opts.detailed_diagnostics {
+                    report_source(mut p,"duplicate-attribute",base+tokens[i].to_u64(),(tokens[i+1]-tokens[i]).to_u64())
+                }
+                i += 4
+                continue
+            }
+            if opts.detailed_diagnostics && key == "id" {
+                id_start = base+tokens[i+2].to_u64()
+                id_stop = base+tokens[i+3].to_u64()
+            }
+            let raw_attr = slice_value(src,wire,tokens[i+2].to_u64(),tokens[i+3].to_u64())
+            a.append(key,decoded_attribute(raw_attr))
+            i += 4
+        }
+        if kind != CLOSE {
+            if opts.source_locations {
+                let tail = if count == 0 { stop } else { tokens[i-1].to_u64() }
+                a.source_id = record_open(mut p.source,input,base,start,tail,name,locations)
+            }
+            if opts.detailed_diagnostics { audit_open(mut p,name,a,base+start,kind == EMPTY,id_start,id_stop) }
+        }
+        if ordinary {
+            let info = if slot < TAG_KEYS.len() { TAG_VALUES[slot] } else { classify(name) }
+            start_tag(mut p,opts,mut stack,kind,name,a,base+start,info)
+        } else if opts.repair_html && (!p.tables.levels.is_empty() || (name == "table" && kind != CLOSE)) {
+            queue_tag(mut p,opts,mut stack,kind,name,a,base+start)
+        } else {
+            deliver_tag(mut p,opts,mut stack,kind,name,a,base+start)
+        }
+    }
+}
+
+priv fn parent_space(stack: Vec<Frame>) -> htmltokens.Space {
+    if stack.is_empty() { .Html } else { stack[stack.len()-1].space_kind }
+}
+
+priv fn styled_font(name: str, a: Attrs) -> bool {
+    name == "font" && (a.contains("face") || a.contains("size") || a.contains("color"))
+}
+
+priv fn frame_space(stack: Vec<Frame>, name: str, a: Attrs, fragment: htmltokens.Space = .Html) -> htmltokens.Space {
+    let parent = if stack.is_empty() { fragment } else { parent_space(stack) }
+    if stack.is_empty() && htmltokens.in_foreign(parent) && htmltokens.exits_foreign(name,styled_font(name,a)) { return .Html }
+    htmltokens.child_space(parent,name,name == "annotation-xml" && htmltokens.html_encoding(attr(a,"encoding")))
+}
+
+priv fn apply_tag(mut p: Page, opts: Options, mut stack: Vec<Frame>, kind: u32, move name: str, move a: Attrs, offset: u64) {
+    p.strip_lf = false
+    if opts.repair_html && !stack.is_empty() && stack[stack.len()-1].scope.open & IN_SELECT != 0 &&
+        in_select(mut p,opts,mut stack,kind,name) { return }
+    let parent_mode = if stack.is_empty() { p.fragment } else { parent_space(stack) }
+    if opts.fragment_html && !htmltokens.in_foreign(parent_mode) {
+        if one_of(name," html head body frame frameset ") { return }
+        if table_part(name) && !in_html_table(stack) && (stack.is_empty() || !stack[stack.len()-1].scope.template) { return }
+    }
+    if opts.repair_html && parent_mode != .Html {
+        let end_break = kind == CLOSE && (name == "p" || name == "br")
+        let breakout = htmltokens.in_foreign(parent_mode) && (end_break ||
+            (kind != CLOSE && htmltokens.exits_foreign(name,styled_font(name,a))))
+        if breakout {
+            while stack.len() > p.foster_floor && htmltokens.in_foreign(parent_space(stack)) {
+                close_top(mut p,opts,mut stack)
+            }
+            if kind == CLOSE && name == "p" && (stack.is_empty() || (stack[stack.len()-1].scope.open & IN_P) == 0) {
+                let info = classify(name)
+                open_frame(mut p,opts,mut stack,name,a,info,true,0)
+                return
+            }
+        }
+        if kind != CLOSE && (breakout || !htmltokens.in_foreign(parent_mode)) &&
+           (one_of(name," body frameset head html ") || (table_part(name) && !in_html_table(stack))) { return }
+        if kind != CLOSE && !breakout && frame_space(stack,name,a,p.fragment) != .Html {
+            let info = classify(name)
+            open_frame(mut p,opts,mut stack,name,a,info,kind == EMPTY,0)
+            return
+        }
+    }
+    if kind == CLOSE && (name != "br" || !opts.repair_html) {
+        if reports(opts) && !stack.is_empty() && stack[stack.len()-1].tag != name {
+            let i = stack.len()
+            let crossed = false
+            while i > 0 {
+                i -= 1
+                if stack[i].tag == name {
+                    if crossed { report_source(mut p,"misnested-formatting",offset,name.len()) }
+                    break
+                }
+                if stack[i].tag == "template" { break }
+                if formatting_tag(stack[i].tag) || (formatting_tag(name) && adoption_block(stack[i].tag)) { crossed = true }
+            }
+        }
+        if opts.repair_html && name == "form" && (stack.is_empty() || !stack[stack.len()-1].scope.template) {
+            if p.detached_form { p.detached_form = false; return }
+            let at = stack.len()
+            while at > p.foster_floor {
+                at -= 1
+                if stack[at].tag == "form" && !stack[at].released_form {
+                    let depth = stack.len()
+                    while depth > at+1 && one_of(stack[depth-1].tag," dd dt li optgroup option p rb rp rt rtc ") { depth -= 1 }
+                    if depth == at+1 { close_until(mut p,opts,mut stack,at) }
+                    else {
+                        stack[at].released_form = true
+                        if depth < stack.len() { close_until(mut p,opts,mut stack,depth) }
+                    }
+                    return
+                }
+            }
+            return
+        }
+        if !p.formatting.is_empty() && forget_formatting(mut p,name) { return }
+        if opts.repair_html && html_end(mut p,opts,mut stack,name) { return }
+        close_to(mut p,opts,mut stack,name,"")
+        if opts.repair_html && name == "table" && stack.len() > p.foster_floor && stack[stack.len()-1].displaced_anchor {
+            close_top(mut p,opts,mut stack)
+        }
+        return
+    }
+    if reports(opts) && !opts.repair_html && table_parent(stack) {
+        let level = TableLevel {before:0}
+        if table_foster(mut level,name,kind,a) && name != "table" {
+            report_source(mut p,"misplaced-table-content",offset,name.len())
+        }
+    }
+    if name == "form" && opts.repair_html && p.detached_form && (stack.is_empty() || !stack[stack.len()-1].scope.template) { return }
+    if name == "form" && !stack.is_empty() && (opts.repair_html || reports(opts)) {
+        if !stack[stack.len()-1].scope.template {
+            for frame in stack {
+                if frame.tag == "form" && !frame.released_form {
+                    if reports(opts) { report_source(mut p,"nested-form",offset,name.len()) }
+                    if opts.repair_html { return }
+                    break
+                }
+            }
+        }
+    }
+    if opts.repair_html {
+        if name == "image" { name = "img" }
+        if template_start(mut p,opts,mut stack,name) { return }
+        if table_part(name) { table_start(mut p,opts,mut stack,name) }
+        if name == "form" && table_parent(stack) {
+            // In template contents an in-table form is still immediately
+            // popped, but the document form pointer is left alone.
+            if !stack[stack.len()-1].scope.template { p.detached_form = true }
+            let info = classify(name)
+            open_frame(mut p,opts,mut stack,name,a,info,true,0)
+            return
+        }
+        // An anchor inserted before a table removes the older anchor
+        // from the active list, but the table remains its child.
+        if name == "a" && p.foster_floor > 0 && stack[p.foster_floor-1].tag == "a" {
+            stack[p.foster_floor-1].displaced_anchor = true
+        }
+        if name == "nobr" { close_to(mut p,opts,mut stack,"nobr"," table td th object marquee applet caption ") }
+        if name.len() <= 3 && one_of(name," rb rp rt rtc ") { finish_ruby(mut p,opts,mut stack,name) }
+    }
+    let info = classify(name)
+    start_tag(mut p,opts,mut stack,kind,name,a,offset,info)
+}
+
+priv fn start_tag(mut p: Page, opts: Options, mut stack: Vec<Frame>, kind: u32, move name: str, move a: Attrs, offset: u64, info: TagInfo) {
+    p.strip_lf = opts.repair_html && (name == "pre" || name == "listing" || name == "textarea")
+    implied(mut p,opts,mut stack,name,info,offset)
+    if !stack.is_empty() && (opts.implicit_tbody || opts.repair_html) {
+        let parent = stack[stack.len()-1].tag
+        let row = opts.repair_html && (name == "td" || name == "th") && one_of(parent," table tbody thead tfoot ")
+        let direct = parent == "table"
+        if opts.repair_html && name == "col" {
+            if direct {
+                let cols = classify("colgroup")
+                open_frame(mut p,opts,mut stack,"colgroup",Attrs {},cols,false,0)
+            }
+        }
+        if opts.implicit_tbody && (name == "tr" || row) && direct {
+            let body = classify("tbody")
+            open_frame(mut p,opts,mut stack,"tbody",Attrs {},body,false,0)
+        }
+        if row {
+            let tr = classify("tr")
+            open_frame(mut p,opts,mut stack,"tr",Attrs {},tr,false,0)
+        }
+    }
+    if !p.formatting.is_empty() { resume_formatting(mut p,opts,mut stack,name) }
+    let mode = frame_space(stack,name,a,p.fragment)
+    let empty = if mode != .Html { kind == EMPTY } else { info.void_element || (opts.repair_html && (name == "basefont" || name == "bgsound" || name == "frame")) }
+    open_in_space(mut p,opts,mut stack,name,a,info,empty,0,mode)
+}
+
+priv fn open_frame(mut p: Page, opts: Options, mut stack: Vec<Frame>, move name: str,
+                   move a: Attrs, info: TagInfo, empty: bool, bound: u64) {
+    let mode = frame_space(stack,name,a,p.fragment)
+    open_in_space(mut p,opts,mut stack,name,a,info,empty,bound,mode)
+}
+
+priv fn open_in_space(mut p: Page, opts: Options, mut stack: Vec<Frame>, move name: str,
+                      move a: Attrs, info: TagInfo, empty: bool, bound: u64, mode: htmltokens.Space) {
+    p.last_text = false
+    let n = stack.len()
+    let parent = if n == 0 { Scope { collecting:opts.context.is_empty() } } else { stack[n-1].scope }
+    if p.run.active { finish_text_run(mut p,opts,parent) }
+    let scope = open_scope(mut p,opts,name,a,parent,info.skip)
+    let index = if opts.ast { p.nodes.len() } else { bound }
+    if opts.ast {
+        if a.source_id > 0 && p.source.locations[a.source_id-1].ast_index.is_none() {
+            p.source.locations[a.source_id-1].ast_index = .Some(index)
+        }
+        p.nodes.push(Node { kind:"element" })
+    }
+    let frame = Frame { space_kind:mode, boundary:index, tag:name, attrs:a, scope:scope, info:info }
+    if !p.rules.is_empty() {
+        select_frame(mut p,opts,mut stack,mut frame)
+    }
+    enter(mut p,opts,mut stack,mut frame)
+    if empty {
+        leave(mut p,opts,mut frame)
+    } else {
+        if opts.repair_html && frame.tag == "template" { frame.scope.open = 0 }
+        if !opts.repair_html || frame.space_kind == .Html { frame.scope.open |= info.opens }
+        if frame.capture || !frame.selected.is_empty() {
+            frame.previous_capture = frame.scope.capture_depth
+            frame.scope.capture_depth = n+1
+        }
+        stack.push(frame)
+    }
+}
+
+priv fn drain(mut p: Page, opts: Options, mut stack: Vec<Frame>) {
+    if !p.tables.levels.is_empty() { flush_table(mut p,opts,mut stack) }
+    if !p.adoption.events.is_empty() { flush_adoption(mut p,opts,mut stack) }
+    if opts.detailed_diagnostics { finish_audit(mut p) }
+    while stack.len() > 0 {
+        close_top(mut p,opts,mut stack)
+    }
+    if p.run.active { finish_text_run(mut p,opts,Scope {}) }
+}
+
+// Finalize once before serializing a projection.
+priv fn prepare_result(mut p: Page, opts: Options) {
+    for spot in p.spots {
+        let pos = position(spot,p.flow)
+        if spot.island { p.hydration.islands[spot.index].position = .Some(pos) }
+        else { p.images[spot.index].position = .Some(pos) }
+    }
+    if opts.operation == "astJson" { return }
+    if opts.links { sort_links(mut p.links) }
+    if opts.forms { finish_labels(mut p) }
+    if opts.text && p.trailing {
+        p.text.length -= 1
+        p.trailing = false
+    }
+    if opts.hydration {
+        if p.hydration.framework.is_empty() {
+            for key in ["next-pages","next-app","nuxt","sveltekit","remix","angular"] {
+                let n = p.payloads.get(key) ?? 0
+                if (key == "angular" && p.angular) || (key != "angular" && n > 0) {
+                    p.hydration.framework = key.clone()
+                    p.hydration.payload_bytes = n
+                    break
+                }
+            }
+        }
+    }
+}
+
+// Compile field-specific filters once. They share the selector traversal
+// without creating selected records or activating the context fallback.
+priv fn add_scope_rule(mut p: Page, selector: str, target: RuleTarget) -> bool {
+    if selector.is_empty() { return true }
+    let .Some(rule) = compile_rule(selector,"",target) else { return false }
+    p.typed_positions = p.typed_positions || rule.typed
+    p.rules.push(rule)
+    true
+}
+
+priv fn prepare(mut p: Page, opts: Options) -> i32 {
+    p.markdown_only = opts.markdown && !opts.ast && !opts.repair_html &&
+        !opts.positions && !opts.hidden && no_other_fields(opts)
+    p.narrow = !opts.detailed_diagnostics && !opts.source_locations && !opts.hidden && !opts.positions && !opts.ast && !opts.head && !opts.hydration &&
+        !opts.meta && !opts.styles && !opts.ids && !opts.forms && !opts.resources &&
+        (!opts.markdown || (!opts.main_only && !opts.content_only && !opts.repair_html &&
+            opts.markdown_include.is_empty() && opts.markdown_exclude.is_empty())) &&
+        !opts.structured_data && !opts.inline_code && !opts.markup && opts.context.is_empty() &&
+        !opts.select.is_some() && !opts.class_prefixes.is_some()
+    if opts.markdown && !opts.origin.is_empty() { p.md_origin = (try std.url.parse(opts.origin)).ok() }
+    update_origin(mut p,opts.markdown)
+    if opts.class_prefixes is .Some(prefixes) {
+        for prefix in prefixes { p.classes.insert(prefix.clone(),0) }
+    }
+    if !add_scope_rule(mut p,opts.context,.Context) { return -4 }
+    if opts.markdown {
+        if !add_scope_rule(mut p,opts.markdown_include,.MarkdownInclude) { return -4 }
+        if !add_scope_rule(mut p,opts.markdown_exclude,.MarkdownExclude) { return -4 }
+    }
+    if opts.select is .Some(rules) {
+        for key in rules.keys_view() {
+            let .Some(rule) = compile_rule(field(rules,key),key,.Select) else { return -4 }
+            p.typed_positions = p.typed_positions || rule.typed
+            rule.visibility = field(opts.selector_hidden,key)
+            if !rule.visibility.is_empty() && rule.visibility != "template" && rule.visibility != "default" { return -1 }
+            rule.group = p.selected.len()
+            p.selected.push(SelectionGroup {key:key.clone()})
+            p.rules.push(rule)
+        }
+    }
+    0
+}
+
+priv fn collect(src: str, tokens: [u32], opts: Options, tree: Option<view Ast>, wire: [u8] = []) -> str {
+    let base = std.url.parse(opts.url) catch { std.Malformed { .. } => return "null" }
+    let p = Page { original:base.text.clone(), site:site_of(base.host), base:base }
+    let status = prepare(mut p,opts)
+    if status != 0 { return if status == -4 { "false" } else { "null" } }
+    if opts.operation == "clean" { return clean_page(src,tokens,opts,mut p) }
+    if tree is .Some(ast) {
+        if !replay(ast,opts,mut p) { return "null" }
+    } else if !walk(src,opts,mut p,wire) { return "null" }
+    if !opts.context.is_empty() && !p.found {
+        let fallback = opts.clone()
+        fallback.context = ""
+        return collect(src,tokens,fallback,tree,wire)
+    }
+    finish(mut p,opts)
+}
+
+pub fn run(src: str, config: str) -> str {
+    let opts = std.json.decode<Options>(config) catch { std.json.Bad { .. } => return "null" }
+    serialize_source(src,opts)
+}
+
+priv fn serialize_source(src: str, opts: Options) -> str {
+    if can_compact_json(opts) { return compact_json(src,opts.url,opts.operation == "parse") }
+    execute(src,opts)
+}
+
+priv fn execute(src: str, opts: Options) -> str {
+    if opts.operation == "fromAst" || opts.operation == "annotate" {
+        let ast = std.json.decode<Ast>(src) ?? return "null"
+        if opts.operation == "annotate" { return annotate_tree(ast,opts) }
+        return extract_ast(ast,opts)
+    }
+    if opts.operation == "consent" { return std.json.encode(consent_list()) }
+    if opts.operation == "styles" || opts.operation == "css" { return css_operation(src,opts) }
+    if opts.operation == "color" { return std.json.encode(parse_color(src)) }
+    if opts.operation == "colors" { return std.json.encode(colors_in(src)) }
+    if opts.operation == "hex" || opts.operation == "distance" {
+        let colors = std.json.decode<Vec<Rgb>>(src) catch { std.json.Bad { .. } => return "null" }
+        if opts.operation == "hex" && colors.len() == 1 { return std.json.encode(hex(colors[0])) }
+        if colors.len() == 2 { return std.json.encode(distance(colors[0],colors[1])) }
+        return "null"
+    }
+    if opts.operation == "site" { return std.json.encode(site_of(src)) }
+    if opts.operation == "protocol" {
+        let scheme = special(src.trim())
+        return if scheme.is_empty() { "null" } else { std.json.encode("$scheme:") }
+    }
+    if opts.operation == "download" { return std.json.encode(download(src)) }
+    if opts.operation == "readers" { return std.json.encode(readers(src,from_map(opts.attributes))) }
+    if opts.operation == "hidden" { return std.json.encode(hidden_mark(src,from_map(opts.attributes))) }
+    if opts.operation != "parse" && opts.operation != "astJson" && opts.operation != "clean" {
+        let base = std.url.parse(opts.url) catch { std.Malformed { .. } => return "null" }
+        if opts.operation == "absolute" { return std.json.encode(absolute(base,src)) }
+        let p = Page { original:base.text.clone(), site:site_of(base.host), base:base }
+        if opts.operation == "kind" { return std.json.encode(link_kind(p,src,opts.resolved)) }
+        if opts.operation == "structured" {
+            let blocks = std.json.decode<Vec<str>>(src) catch { std.json.Bad { .. } => return "null" }
+            for block in blocks { json_ld(mut p,block) }
+            return std.json.encode(p.structured)
+        }
+        return "null"
+    }
+    if opts.operation != "clean" { return collect(src,[],opts,.None) }
+    // Cleaning retains source offsets for rewrite decisions.
+    let tokens = Vec.with_capacity<u32>(std.num.min(src.len()/2+64,262144))
+    if !tokenize(src,mut tokens,true) { return "null" }
+    collect(src,tokens.view_of(),opts,.None)
+}
+
+// Parse the byte representation of an input with typed options. By default
+// the bytes are UTF-8. Set options.bytes for BOM, header and meta sniffing.
+pub fn run_bytes(input: [u8], options: Options) -> Option<str> {
+    let data = if options.operation == "parse" && !options.bytes && input.len() >= 8192 && !options.ast {
+        collect("",[],options,.None,input)
+    } else if options.operation == "fromAst" && !options.bytes {
+        project_json(input,options) ?? execute(std.text.from_utf8_slice(input) ?? return .None,options)
+    } else {
+        let src = if options.bytes { decode_bytes(input,options) } else { std.text.from_utf8_slice(input) ?? return .None }
+        serialize_source(src,options)
+    }
+    .Some(data)
+}

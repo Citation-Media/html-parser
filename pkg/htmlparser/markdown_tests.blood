@@ -1,0 +1,164 @@
+namespace htmlparser;
+
+// A projection that skips unused attributes must agree with the collector
+// that retains all of them and with a replay of the unmodified tree.
+@derive(std.Json)
+priv struct Rendered { markdown: str }
+
+priv fn rendered(src: str, opts: Options) -> str fails { std.json.Bad } {
+    std.json.decode<Rendered>(execute(src,opts))?.markdown
+}
+
+test "plain Markdown keeps list attributes, first values, base and role across every projection" {
+    let html = r#"<base href="https://other.invalid"><article id="i" role="main"><ol start="4"><li value="8"><a HREF=" /a?a=1&amp;b=2 " href="/drop">λ</a><li><img src="/i.jpg" alt="a[b]"></ol></article>"#
+    let opts = Options {url:"https://site.test/a",markdown:true}
+    let ast = parse_ast(html,opts.url) ?? fail std.NotFound {}
+    for main in [false,true] {
+        opts.main_only = main
+        for origin in ["","https://cdn.org:444/a"] {
+            opts.origin = origin.clone()
+            let host = if origin.is_empty() { "https://other.invalid" } else { "https://cdn.org:444" }
+            let expected = "8. [λ]($host/a?a=1&b=2)\n9. ![a\\[b\\]]($host/i.jpg)"
+            let result = execute(html,opts)
+            assert(rendered(html,opts)? == expected)
+            assert(extract_ast(ast,opts) == result)
+            assert(project_json(std.json.encode(ast),opts) == .Some(result))
+            let all = opts.clone()
+            all.ast = true
+            all.links = true
+            all.images = true
+            assert(rendered(html,all)? == expected)
+            stream_md_check(html,opts)?
+        }
+    }
+}
+
+test "ordinary Markdown destinations preserve escaping and full URL fallback" {
+    for base in ["https://site.test/dir/","https://example.org:8080/a","https://name:pw@other.org/r","http://exa(mple).org/","ftp://server.test/app/"] {
+        let parsed = std.url.parse(base) ?? continue
+        let opts = Options {url:"https://site.test/",origin:base.clone(),markdown:true}
+        for ref in [" /docs?a=1&b=2 ","/news(2)","//cdn.org/file","/../x","/a%20b","/x#y","?q","mailto:NAME@ORG","x","/",""] {
+            let url = absolute(parsed,ref).replace("(","%28").replace(")","%29")
+            let src = "<a href=\"$ref\">A</a><img alt=\"B\\C\" src=\"$ref\">"
+            assert(rendered(src,opts)? == "[A]($url)![B\\\\C]($url)")
+        }
+    }
+}
+
+test "content filtering preserves exact tokens and original ASCII case policies" {
+    let opts = Options {url:"https://site.test/",markdown:true,content_only:true,exclude_layout:true}
+    for attr in ["class='a\tSR-ONLY'", "class='x\u{c}skip-link  z'","role='navigation'","id='Main-FOOTER'","class='rcb-content-blocker'","id='cc-main'","class='B et-l--footer'"] {
+        assert(rendered("<div $attr>X</div>Y",opts)? == "Y")
+    }
+    for attr in ["role='navigation '","id='site-header footer'", "id='CC-MAIN'", "class='CMPLZ-blocked-content-notice'", "class='sr-only\u{b}abc'","class='not-sr-only'"] {
+        assert(rendered("<div $attr>X</div>Y",opts)? == "X\n\nY")
+    }
+    assert(rendered("<header>X</header><main><header>Y</header><p hidden>z<div>Z</div></main>",opts)? == "Y\n\nZ")
+}
+
+test "plain rendering keeps hidden and layout content unless a Markdown rule excludes it" {
+    let src = "<div hidden class='sr-only' role='dialog'>A</div><div role='main'><p hidden>B</p><p>C</p></div>"
+    let opts = Options {url:"https://site.test/",markdown:true}
+    assert(rendered(src,opts)? == "A\n\nB\n\nC")
+    opts.main_only = true
+    assert(rendered(src,opts)? == "B\n\nC")
+    opts.content_only = true
+    assert(rendered(src,opts)? == "C")
+    opts.keep_hidden = true
+    assert(rendered(src,opts)? == "B\n\nC")
+    opts.markdown_exclude = "[hidden]"
+    assert(rendered(src,opts)? == "C")
+}
+
+test "Markdown whitespace, references, backslashes and pipes survive arbitrary chunks" {
+    for content in [true,false] {
+        let opts = Options {url:"https://site.test/",markdown:true,content_only:content}
+        for src in [
+            "a<b> b   \t </b> c\u{b}d\u{c}e&amp;copy; Z",
+            "<table><tr><td>\\A | [a]\\<td>A &lt; &amp; B|C</table>",
+            "<em> \u{b} </em>x <details> &lt;x&gt; &amp;copy; </details>",
+            "<em>   </em><a href=''>[x]</a> <pre><code> </code></pre>",
+            "<p>ß 👩‍💻\t\\a  b</p><p>z \\ a [b] c</p>",
+        ] {
+            let ast = parse_ast(src,opts.url) ?? fail std.NotFound {}
+            assert(extract_ast(ast,opts) == execute(src,opts))
+            stream_md_check(src,opts)?
+        }
+    }
+}
+
+
+test "the long text shortcut preserves cross-lane whitespace and bracket escaping" {
+    let run = "abcdefghijklmno "
+    for _ in 0..4 { run.push(run.clone()) }
+    for i in 0..32 {
+        for special in ["", "  ", "\t", "\u{0}", "\u{b}", "\\", "]", "[", "🦊", "\u{c}"] {
+            let text = run[0..128+i].clone()
+            text.push(special)
+            text.push(run)
+            let old = collapse(text)
+            if text.contains("[") || text.contains("]") { old = escape_label(old) }
+            let actual = ""
+            md_append(mut actual,text,false)
+            assert(actual == old)
+            let escaped = ""
+            md_append(mut escaped,text,true)
+            assert(escaped == escape_label(collapse(text)))
+        }
+    }
+}
+
+test "attribute pruning preserves link metadata and image fallbacks for combined output" {
+    let html = r#"<OL class="a" START=3><li id=i value=5><a DATA-TRACK="a&amp;b" REL="nofollow" TARGET=_blank ARIA-LABEL="More &amp; more" href=" /read?a=1&amp;b=2 " HREF="/drop">open</a><img width=60 alt="A" src="/p.jpg" loading=lazy height=40 srcset="/p.jpg 1x, /p2.jpg 2x"><img src="data:x" data-src="/lazy" data-lazy-src="/fallback" alt=""></li></ol>"#
+    let opts = Options {url:"https://site.test/",markdown:true}
+    let ast = parse_ast(html,opts.url) ?? fail std.NotFound {}
+    for links in [false,true] {
+        for images in [false,true] {
+            opts.links = links
+            opts.images = images
+            let result = execute(html,opts)
+            assert(result == extract_ast(ast,opts))
+            assert(result == (project_json(std.json.encode(ast),opts) ?? ""))
+            assert(result.contains("5. [open](https://site.test/read?a=1&b=2)"))
+            assert(!result.contains("/drop"))
+            if links {
+                assert(result.contains("More & more") && result.contains("nofollow") && result.contains("_blank"))
+            }
+            if images {
+                assert(result.contains("https://site.test/lazy") && result.contains("https://site.test/p2.jpg") && result.contains("\"loading\":\"lazy\""))
+            }
+        }
+    }
+}
+
+test "empty projections leave the attribute pool available to following elements" {
+    let opts = Options {url:"https://site.test/",markdown:true}
+    let base = std.url.parse(opts.url)?
+    let p = Page {original:base.text.clone(),site:site_of(base.host),base}
+    assert(prepare(mut p,opts) == 0)
+    let src = "<a href='/first'>First</a><ul class=cards>"
+    for _ in 0..32 { src.push("<li class=item><a class=stub>item</a>") }
+    src.push("</ul>")
+    assert(walk(src,opts,mut p))
+    assert(p.reusable_attrs.len() == 1)
+    src.push("<a name=last href='/last' HREF='/drop'>Last</a>")
+    let result = rendered(src,opts)?
+    assert(result.starts_with("[First](https://site.test/first)") && result.ends_with("[Last](https://site.test/last)"))
+    stream_md_check(src,opts)?
+}
+
+test "ordinary tag handling keeps foreign integration points on replay" {
+    let opts = Options {url:"https://site.test/",markdown:true,links:true,headings:true}
+    for src in [
+        "<svg><title>x</title><a href=/s /></svg><math><annotation-xml encoding=text/html><p>y</annotation-xml></math><a href=/z>z</a>",
+        "<svg><foreignObject><h2>X</h2><a href='/f'>Y</a></foreignObject></svg><a href=/z>z</a>",
+        "<math><mtext><a href='/one'>one</a></mtext></math><a href='/z'>Z</a>",
+    ] {
+        let doc = parse_ast(src,opts.url) ?? fail std.NotFound {}
+        let expected = execute(src,opts)
+        assert(expected.contains("https://site.test/z"))
+        assert(extract_ast(doc,opts) == expected)
+        repair_stream(src,opts,expected)
+        assert(project_json(std.json.encode(doc),opts) == .Some(expected))
+    }
+}

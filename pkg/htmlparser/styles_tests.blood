@@ -1,0 +1,16 @@
+namespace htmlparser;
+
+test "font faces keep declaration order and independent blocks across repeated origins" {
+    let source = r#"[{"origin":"inline","css":"@font-face {src:url(a.woff); font-family:A; font-weight:400} @font-face { src:url(missing); }"},{"origin":"inline","css":"@font-face {font-family:B; src:url(b.woff);font-display:swap;} @font-face {font-family:C}"},{"origin":"site.css","css":"@font-face {font-family:D; font-style:italic}"}]"#
+    let result = css_operation(source,Options {url:"",operation:"styles"})
+    let map = std.json.decode<StyleMap>(result)?
+    assert(map.font_faces.len() == 4)
+    for i in 0..4 {
+        let names = ["A","B","C","D"]
+        assert(field(map.font_faces[i],"family") == names[i])
+    }
+    assert(field(map.font_faces[0],"src") == "url(a.woff)")
+    assert(field(map.font_faces[0],"weight") == "400" && !map.font_faces[1].contains("weight"))
+    assert(field(map.font_faces[1],"display") == "swap")
+    assert(!map.font_faces[2].contains("src") && field(map.font_faces[3],"style") == "italic")
+}

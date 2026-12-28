@@ -1,0 +1,158 @@
+namespace htmlparser;
+
+// A foreign name like <svg><tr> does not establish HTML table scope.
+// Conversely an HTML cell outside SVG remains in scope across an
+// integration point. Stop at a template or the nearest real table.
+priv fn in_html_table(stack: Vec<Frame>) -> bool {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].space_kind != .Html { continue }
+        if stack[i].tag == "table" { return true }
+        if stack[i].tag == "template" { break }
+    }
+    false
+}
+
+priv fn table_part(name: str) -> bool {
+    name.len() <= 8 && one_of(name," caption col colgroup tbody td tfoot th thead tr ")
+}
+
+priv fn finish_ruby(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str) {
+    let i = stack.len()
+    let keep_rtc = tag == "rp" || tag == "rt"
+    let depth = i
+    while depth > 0 {
+        let t = stack[depth-1].tag
+        if t == "ruby" { break }
+        if one_of(t," table td th template object marquee applet caption ") { return }
+        depth -= 1
+    }
+    if depth == 0 { return }
+    while i > 0 {
+        let current = stack[i-1].tag
+        if !one_of(current," dd dt li optgroup option p rb rp rt rtc ") || (keep_rtc && current == "rtc") {
+            if i < stack.len() { close_until(mut p,opts,mut stack,i) }
+            return
+        }
+
+        i -= 1
+    }
+}
+
+// A select accepts option groups, options, rules, scripts and templates.
+// A second select ends the first one. Text between ignored tags is kept.
+priv fn in_select(mut p: Page, opts: Options, mut stack: Vec<Frame>, kind: u32, tag: str) -> bool {
+    if tag == "select" || (kind != CLOSE && one_of(tag," input keygen textarea ")) ||
+        ((tag == "table" || table_part(tag)) && in_html_table(stack)) {
+        close_to(mut p,opts,mut stack,"select"," template ")
+        return tag == "select"
+    }
+    if kind != CLOSE && tag == "hr" {
+        close_to(mut p,opts,mut stack,"option"," select ")
+        close_to(mut p,opts,mut stack,"optgroup"," select ")
+        return false
+    }
+    !one_of(tag," optgroup option script template ")
+}
+
+priv fn html_end(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str) -> bool {
+    if tag == "p" {
+        let i = stack.len()
+        while i > p.foster_floor {
+            i -= 1
+            if stack[i].tag == "p" {
+                close_until(mut p,opts,mut stack,i)
+                return true
+            }
+            if scope_boundary(stack[i]) || stack[i].tag == "button" { break }
+        }
+        let info = classify("p")
+        open_frame(mut p,opts,mut stack,"p",Attrs {},info,true,0)
+        return true
+    }
+    if !stack.is_empty() && parent_space(stack) == .Html &&
+        !one_of(tag," html head body template table form applet marquee object button caption select ") &&
+        !table_part(tag) && !formatting_tag(tag) && !adoption_block(tag) {
+        let i = stack.len()
+        while i > p.foster_floor {
+            i -= 1
+            if stack[i].tag == tag { break }
+            if stack[i].info.closes_p || one_of(stack[i].tag," button td th template object applet marquee caption listing ") { return true }
+        }
+    }
+    if tag == "li" {
+        close_to(mut p,opts,mut stack,"li"," ul ol table td th ")
+        return true
+    }
+    false
+}
+
+priv fn scope_boundary(f: Frame) -> bool {
+    if f.space_kind != .Html { return f.space_kind != .Math && f.space_kind != .Svg }
+    formatting_marker(f.tag) || f.tag == "table"
+}
+
+@derive(Copy,std.Eq)
+pub enum TemplateMode { Initial, Body, Table, Section, Row, Columns }
+
+// A template starts with a fresh insertion mode. Its first structural
+// child selects a table context even when there is no enclosing table.
+priv fn template_start(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str) -> bool {
+    let n = stack.len()
+    if n == 0 || !stack[n-1].scope.template || one_of(tag," script style template base link meta title ") { return false }
+    let i = n
+    while i > 0 && stack[i-1].tag != "template" {
+        if stack[i-1].tag == "table" || stack[i-1].space_kind != .Html { return false }
+        i -= 1
+    }
+    if i == 0 { return false }
+    let mode = stack[i-1].template_mode
+    if mode == .Initial {
+        mode = match tag {
+            "col" => .Columns
+            "tr" => .Section
+            "td" | "th" => .Row
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => .Table
+            _ => .Body
+        }
+        stack[i-1].template_mode = mode
+    }
+    if mode == .Columns { return tag != "col" }
+    if mode == .Body { return table_part(tag) }
+    if !table_part(tag) {
+        if n > i && table_parent(stack) { close_until(mut p,opts,mut stack,i) }
+        return false
+    }
+    let cell = tag == "td" || tag == "th"
+    if mode == .Row { return !cell }
+    if mode == .Section && !cell && tag != "tr" { return true }
+    if n == i {
+        if mode == .Table && (cell || tag == "tr") {
+            let body = classify("tbody")
+            open_frame(mut p,opts,mut stack,"tbody",Attrs {},body,false,0)
+        }
+        if cell {
+            let row = classify("tr")
+            open_frame(mut p,opts,mut stack,"tr",Attrs {},row,false,0)
+        }
+    }
+    false
+}
+
+priv fn table_start(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str) {
+    if tag == "col" || tag == "colgroup" {
+        let i = stack.len()
+        while i > 0 {
+            let t = stack[i-1].tag
+            if t == "template" || (tag == "col" && t == "colgroup") { break }
+            if t == "table" {
+                if i < stack.len() { close_until(mut p,opts,mut stack,i) }
+                break
+            }
+            i -= 1
+        }
+    } else if tag == "tr" || tag == "td" || tag == "th" {
+        close_group(mut p,opts,mut stack," caption colgroup ","table")
+    }
+}

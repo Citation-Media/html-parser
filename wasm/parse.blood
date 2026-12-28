@@ -1,0 +1,19 @@
+namespace transport;
+
+// These symbols are supplied by the linked Wasm runtime. Neither is a host import.
+pub extern service Output {
+    fn alloc(size: u32, alignment: u32) -> u32 = "blood_alloc";
+    fn copy(dst: u32, @ptr bytes: [u8], len: u32) -> u32 = "memcpy";
+}
+
+@export("parse")
+pub fn parse(input: [u8], config: [u8], mut out: [u32]) -> i32 needs { Output } {
+    let opts = htmlparser.decode_options(config) ?? return -1
+    let data = htmlparser.run_bytes(input,opts) ?? return -1
+    if out.len() != 1 || data.len() + input.len() + config.len() > 50331648 { return -2 }
+    let size = data.len().to_u32()
+    let ptr = Output.alloc(size,16)
+    if ptr == 0 { return -3 }
+    out[0] = Output.copy(ptr,data,size)
+    data.len().to_i32()
+}

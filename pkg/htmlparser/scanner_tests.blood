@@ -1,0 +1,106 @@
+namespace htmlparser;
+
+test "span output grows past initial capacity" {
+    let src: [u8; 4] = [60, 97, 62, 120]
+    let out = Vec.with_capacity<u32>(4)
+    assert(tokenize(src,mut out,false))
+    assert(out.len() == 8)
+    assert(out[0] == 1 && out[1] == 1 && out[2] == 2)
+    assert(out[4] == 0 && out[5] == 3 && out[6] == 4)
+}
+
+priv fn units(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..s.len() { v.push(s.byte(i)) }
+    v
+}
+
+test "quoted delimiters, boolean attributes, comments and incomplete tags" {
+    let src = units("<a x='>' y><!-- <a> -->z</a><p")
+    let out = Vec.with_capacity<u32>(4)
+    assert(tokenize(src,mut out,false))
+    assert(out.len() == 20)
+    assert(out[3] == 2 && out[6] == 6 && out[7] == 7)
+    assert(out[8] == 9 && out[10] == out[11])
+    assert(out[12] == 0 && out[14] - out[13] == 1)
+    assert(out[16] == 2)
+}
+
+test "raw script text ends at a matching tag with a name delimiter" {
+    let src = units("<SCRIPT>if(a<b) x='</scripted>';</script><br/>")
+    let out = Vec.with_capacity<u32>(4)
+    assert(tokenize(src,mut out,false))
+    assert(out.len() == 16)
+    assert(out[0] == 1 && out[4] == 0 && out[8] == 2 && out[12] == 3)
+    assert(out[5] == 8 && out[6] + 2 == out[9])
+}
+
+test "lossless incremental JSON across a long raw text range" {
+    let source = "<script>"
+    for _ in 0..10000 { source.push("🦊<i>") }
+    source.push("</script><p")
+    let reader = TokenReader {}
+    let output = ""
+    let chunks: u64 = 0
+    while !reader.finished {
+        let part = reader.read_json(source) ?? fail std.NotFound {}
+        output.push(part)
+        chunks += 1
+    }
+    assert(chunks >= 2)
+    assert(output.contains("\"type\":\"incomplete\""))
+    assert(output.contains("\"type\":\"close\""))
+    let values = std.json.decode<Vec<std.json.Value>>(output)?
+    assert(values.len() == 4)
+}
+
+test "deferred UTF-8 materialization preserves text in every projection" {
+    let source = "<head><title>Café &#38; 日本語</title><style>.x { font-family: 'Ä'; }</style></head>"
+    source.push("<main><h1>A<script><!--<script>🦊</script>--></script>B</h1><a href='?x=5&amp;y=6'>Ä🌳</a>")
+    source.push("<script type='application/ld+json'>{\"headline\":\"")
+    for _ in 0..1024 { source.push("München & Berlin") }
+    source.push("\"}</script></main><p>see &amp;</p>")
+    let url = "https://example.org/"
+    for opts in [
+        Options {url:url.clone(),links:true,headings:true},
+        Options {url:url.clone(),ast:true,repair_html:true,markdown:true,links:true},
+        Options {url:url.clone(),text:true,meta:true,structured_data:true,head:true,inline_code:true,styles:true},
+        Options {url:url.clone(),context:".not-present",headings:true,text:true,diagnostics:true},
+        Options {url:url.clone(),operation:"astJson",ast:true},
+    ] {
+        let expected = execute(source,opts)
+        assert(collect("",[],opts,.None,source) == expected)
+    }
+}
+
+test "UTF-16 counts agree with the scalar definition across vector and chunk boundaries" {
+    let prefix = ""
+    for _ in 0..48 {
+        let s = prefix.clone()
+        for ch in ["\u{0}\u{7f}","\u{80}\u{7ff}","\u{800}\u{d7ff}","\u{e000}\u{ffff}","\u{10000}\u{10ffff}","München ☀ 📬"] {
+            s.push(ch)
+            let units: u64 = 0
+            for scalar in s.chars() { units += if scalar > 65535 { 2 } else { 1 } }
+            assert(length(s) == units)
+            assert(limit(s,units) == s)
+            for i in 0..s.len()+1 {
+                let j = s.floor_char_boundary(i)
+                assert(length(s[0..j])+length(s[j..s.len()]) == units)
+            }
+        }
+        prefix.push("a")
+    }
+}
+
+test "attribute-free starts and exact end tags retain every tag-level side effect" {
+    let source = "<head><style>body{margin:0}</style><script>ready()</script></head><body><main><dialog><h1>Closed</h1></dialog><h2>One</h2><p>Here</p invalid><form><button>Send</button></form></main></body>"
+    let opts = Options {url:"https://site.test/",hidden:true,positions:true,ids:true,styles:true,
+        resources:true,meta:true,headings:true,forms:true,inline_code:true,hydration:true,markup:true,
+        diagnostics:true,source_locations:true,ast:true,text:true}
+    let out = execute(source,opts)
+    for expected in ["\"styleElements\":1","body{margin:0}","ready()","\"hidden\":true","Send","\"diagnostics\":[]"] {
+        assert(out.contains(expected))
+    }
+    assert(collect("",[],opts,.None,source) == out)
+    repair_stream(source,opts,out)
+}

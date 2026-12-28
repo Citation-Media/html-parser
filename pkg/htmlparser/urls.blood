@@ -1,0 +1,264 @@
+namespace htmlparser;
+
+// Keep only the last two labels, or the last three under a second-level
+// suffix. Track offsets rather than allocating and joining a list of labels.
+priv fn site_of(host: str) -> str {
+    let name = lower(host)
+    let start: u64 = if name.starts_with("www.") { 4 } else { 0 }
+    let last = start
+    let second = start
+    let third = start
+    for i in start..name.len() {
+        if name.byte(i) == 46 {
+            third = second
+            second = last
+            last = i+1
+        }
+    }
+    if second > start && one_of(name[second..last-1].clone()," co com org net gov gv ac edu or ") {
+        second = third
+    }
+    name[second..name.len()].clone()
+}
+
+priv fn special(s: str) -> str {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 58 && i > 0 {
+            let proto = lower(s[0..i].clone())
+            return if proto == "http" || proto == "https" { "" } else { proto }
+        }
+        if !alpha(c) && (i == 0 || !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46)) { break }
+    }
+    ""
+}
+
+priv fn absolute(base: std.url.Url, s: str) -> str {
+    let ref = std.text.trim_view(s)
+    let proto = special(ref)
+    if proto == "mail" || proto == "mailto" {
+        let end = ref.find("?") ?? ref.len()
+        return "mailto:${lower(ref[proto.len()+1..end].clone())}${ref[end..ref.len()]}"
+    }
+    if !proto.is_empty() { return ref.to_owned() }
+    let url = base.resolve(ref) catch { std.Malformed { .. } => return ref.to_owned() }
+    url.text
+}
+
+pub struct Target { text: str, kind: str }
+
+priv fn http_origin(base: std.url.Url) -> str {
+    if (base.scheme == "http" || base.scheme == "https") && base.userinfo.is_empty() {
+        return base.origin()
+    }
+    ""
+}
+
+priv fn update_origin(mut p: Page, markdown: bool = false) {
+    p.urls.clear()
+    p.targets.clear()
+    p.origin = http_origin(p.base)
+    if markdown {
+        // An explicit Markdown origin survives changes to the document
+        // base. Escape only the prefix here. plain_root rejects parentheses.
+        let root = if p.md_origin is .Some(base) { http_origin(base) } else { p.origin.clone() }
+        p.md_root = md_escape_url(root)
+    }
+    p.base_kind = if site_of(p.base.host) == p.site { "internal" } else { "external" }
+}
+
+// Only shortcut already canonical root-relative references. Let the WHATWG
+// resolver handle authority changes, dot segments, escapes, and fragments.
+priv fn plain_root(s: str) -> bool {
+    if !s.starts_with("/") || s.starts_with("//") { return false }
+    let bytes: [u8] = s
+    for i in 1..bytes.len() {
+        let c = bytes[i]
+        if alpha(c) || (c >= 48 && c <= 57) || c == 47 || c == 45 || c == 95 ||
+            c == 63 || c == 61 || c == 38 || c == 126 || c == 43 { continue }
+        if c == 46 && bytes[i-1] != 47 { continue }
+        return false
+    }
+    true
+}
+
+priv fn resolve_slow(p: Page, ref: str) -> Target {
+    if !special(ref).is_empty() { return Target { text:absolute(p.base,ref), kind:"special" } }
+    let parsed = if ref.starts_with("https://") || ref.starts_with("http://") {
+        std.url.parse(ref) catch { std.Malformed { .. } => return Target { text:ref.clone(), kind:"external" } }
+    } else {
+        p.base.resolve(ref) catch { std.Malformed { .. } => return Target { text:ref.clone(), kind:"external" } }
+    }
+    let kind = if anchor(p,ref,parsed.text) { "anchor" }
+        else if parsed.host == p.base.host { p.base_kind.clone() }
+        else if site_of(parsed.host) == p.site { "internal" } else { "external" }
+    Target { text:parsed.text, kind:kind }
+}
+
+priv fn target(mut p: Page, s: str) -> Target {
+    let ref = std.text.trim_view(s)
+    if !p.origin.is_empty() && plain_root(ref) {
+        return Target { text:"${p.origin}$ref", kind:p.base_kind.clone() }
+    }
+    let i = p.urls.get(ref) ?? p.targets.len()
+    if i < p.targets.len() { return p.targets[i].clone() }
+    let key = ref.to_owned()
+    let result = resolve_slow(p,key)
+    if p.urls.len() < 1024 && ref.len() <= 2048 {
+        p.urls.insert(key,p.targets.len())
+        p.targets.push(result.clone())
+    }
+    result
+}
+
+priv fn resolve(mut p: Page, s: str) -> str { target(mut p,s).text }
+
+priv fn anchor(p: Page, ref: str, url: str) -> bool {
+    (ref.starts_with("#") || ref.starts_with("/#")) && before(url,"#") == before(p.original,"#")
+}
+
+priv fn before(s: str, sep: str) -> str {
+    let i = s.find(sep) ?? s.len()
+    s[0..i].clone()
+}
+
+priv fn link_kind(p: Page, href: str, url: str) -> str {
+    let written = href.trim()
+    if !special(written).is_empty() { return "special" }
+    if anchor(p,written,url) { return "anchor" }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return "external" }
+    if site_of(parsed.host) == p.site { "internal" } else { "external" }
+}
+
+priv fn download(url: str) -> bool {
+    let end = std.bytes.find_byte2(url,0,url.len(),63,35)
+    let i = end
+    while i > 0 && end-i <= 4 {
+        i -= 1
+        if url.byte(i) == 46 {
+            return one_of(lower(url[i+1..end].clone()), " pdf doc docx xls xlsx ppt pptx odt ods odp rtf csv epub vcf ics zip rar 7z tar gz tgz bz2 exe msi dmg apk mp3 m4a wav ogg mp4 m4v webm avi mov mkv wmv jpg jpeg png gif svg webp avif bmp tif tiff ico ")
+        }
+    }
+    false
+}
+
+priv fn add_link(mut p: Page, opts: Options, f: Frame) {
+    let .Some(href) = f.attrs.get_view("href") else { return }
+    if href.is_empty() { return }
+    let link = target(mut p,href)
+    let url = link.text
+    if url.contains("/cdn-cgi/l/email-protection") { return }
+    if p.link_index.get_cloned(url) is .Some(i) {
+        p.links[i].count += 1
+        if opts.hidden && !f.scope.hidden { p.links[i].hidden = .Some(false) }
+        return
+    }
+    let kind = link.kind
+    if opts.kinds is .Some(kinds) { if !kinds.contains(kind) { return } }
+    let resource = download(url)
+    if resource && !opts.downloads { return }
+    p.link_index.insert(url.clone(), p.links.len())
+    p.links.push(Link {
+        url: url, text: clean(f.text), kind: kind, resource: resource,
+        label: f.attrs.get_cloned("aria-label"), target: f.attrs.get_cloned("target"),
+        rel: f.attrs.get_cloned("rel"), hidden: marked(opts, f.scope),
+    })
+}
+
+priv fn sources(mut p: Page, s: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let expect_url = true
+    for word in std.text.split_whitespace(s) {
+        if word.starts_with("data:") {
+            expect_url = word.ends_with(",")
+            continue
+        }
+        let parts = word.split(",")
+        for i in 0..parts.len() {
+            if i > 0 { expect_url = true }
+            if expect_url && !parts[i].is_empty() {
+                let url = resolve(mut p, parts[i])
+                if !result.contains(url) { result.push(url) }
+                if result.len() >= 20 { return result }
+            }
+            expect_url = parts[i].is_empty()
+        }
+    }
+    result
+}
+
+priv fn image_url(mut p: Page, a: Attrs) -> Option<str> {
+    for key in ["src","data-src","data-lazy-src"] {
+        if a.get_view(key) is .Some(v) && !v.is_empty() && !v.starts_with("data:") {
+            return .Some(resolve(mut p,v))
+        }
+    }
+    .None
+}
+
+priv fn image(mut p: Page, opts: Options, f: Frame) {
+    let a = f.attrs
+    let .Some(url) = image_url(mut p,a) else { return }
+    if p.image_index.get_cloned(url) is .Some(i) {
+        if opts.hidden && !f.scope.hidden { p.images[i].hidden = .Some(false) }
+        return
+    }
+    let i = p.images.len()
+    p.image_index.insert(url.clone(),i)
+    if opts.positions { p.spots.push(Spot { index:i, island:false, skipped:f.scope.skipped, carousel:f.scope.carousel, fixed:f.scope.fixed, text:p.flow, images:p.pictures }) }
+    let alt: Option<str> = if a.get_view("alt") is .Some(v) { .Some(clean(v)) } else { .None }
+    let set = a.get_view("srcset")
+    let urls: Option<Vec<str>> = if set is .Some(v) && !v.is_empty() { .Some(sources(mut p,v)) } else { .None }
+    p.images.push(Image {
+        url:url, alt:alt, width:a.get_cloned("width"), height:a.get_cloned("height"),
+        loading:a.get_cloned("loading"), srcset:set.is_some(), sources:urls, hidden:marked(opts,f.scope)
+    })
+}
+
+// The common case is a page of distinct links, already in order.
+// Sort only indices for the remaining pages. Stable descending byte
+// passes preserve discovery order on ties without copying URL records.
+priv fn sort_links(mut links: Vec<Link>) {
+    let n = links.len()
+    if n < 2 { return }
+    let high = links[0].count
+    let sorted = true
+    for i in 1..n {
+        high = std.num.max(high,links[i].count)
+        if links[i-1].count < links[i].count { sorted = false }
+    }
+    if sorted { return }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let work = order.clone()
+    let shift: u64 = 0
+    while high > 0 {
+        let next: [u64;256] = [0;256]
+        for link in links { next[(link.count >> shift)&255] += 1 }
+        let start: u64 = 0
+        for i in 0..256 {
+            let count = next[255-i]
+            next[255-i] = start
+            start += count
+        }
+        for i in order {
+            let bucket = (links[i].count >> shift)&255
+            work[next[bucket]] = i
+            next[bucket] += 1
+        }
+        std.mem.swap(mut order,mut work)
+        high = high >> 8
+        shift += 8
+    }
+    // order[destination] = old index. Rotate each cycle in place.
+    for i in 0..n {
+        let j = i
+        while order[j] != i {
+            let source = order[j]
+            links.swap(j,source)
+            order[j] = j
+            j = source
+        }
+        order[j] = j
+    }
+}

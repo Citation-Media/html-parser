@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
   # Publishes through npm trusted publishing: the job proves its identity with a short-lived OIDC
   # token instead of a long-lived NPM_TOKEN, and npm attaches provenance on its own.
@@ -33,52 +36,80 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: npm
 
-      - name: Check that the tag matches package.json
+      - name: Check the version and extract release notes
         id: version
         run: |
-          set -eu
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           PACKAGE_VERSION="$(node -p "require('./package.json').version")"
           if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
             echo "Tag $GITHUB_REF_NAME does not match package.json version $PACKAGE_VERSION" >&2
             exit 1
           fi
+          awk -v version="$VERSION" '
+            /^## / { if (found) exit; found = $2 == version; next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"
           # A prerelease such as 0.2.0-rc.1 must not move the latest dist-tag.
           case "$VERSION" in
             *-*) echo "DIST_TAG=next" >> "$GITHUB_OUTPUT" ;;
             *) echo "DIST_TAG=latest" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - name: Install
+      - name: Set up Blood and the Wasm linker
+        run: bash .github/setup-blood.sh
+
+      - name: Install and build
         run: npm ci
 
-      # prepublishOnly checks and tests, and prepare builds, before anything is uploaded. A version that is
-      # already on npm, such as the first one, which npm requires to be published by hand before
-      # trusted publishing can be set up, is skipped, so the GitHub release still follows.
-      - name: Publish to npm
-        run: |
-          set -eu
-          if npm view "@citation-media/html-parser@${GITHUB_REF_NAME#v}" version >/dev/null 2>&1; then
-            echo "${GITHUB_REF_NAME#v} is already on npm; skipping publish."
-          else
-            npm publish --access public --tag "${{ steps.version.outputs.DIST_TAG }}"
-          fi
+      - name: Check both runtimes, Git dependencies and the packed release
+        run: npm run release:check
 
-      - name: Create the GitHub release
+      - name: Publish the verified archive to npm
+        env:
+          DIST_TAG: ${{ steps.version.outputs.DIST_TAG }}
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum --check SHA256SUMS)
+          archive="./release/citation-media-html-parser-${GITHUB_REF_NAME#v}.tgz"
+          status="$(curl --silent --show-error --retry 3 --output "$RUNNER_TEMP/metadata.json" \
+            --write-out '%{http_code}' "https://registry.npmjs.org/@citation-media%2Fhtml-parser/${GITHUB_REF_NAME#v}")"
+          case "$status" in
+            404) npm publish "$archive" --access public --tag "$DIST_TAG" ;;
+            200)
+              existing="$(jq -er .dist.integrity "$RUNNER_TEMP/metadata.json")"
+              actual="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+              if [[ "$existing" != "$actual" ]]; then
+                echo "That npm version already contains a different archive." >&2
+                exit 1
+              fi
+              echo "The same archive is already on npm."
+              ;;
+            *) echo "Unexpected npm registry response $status" >&2; exit 1 ;;
+          esac
+
+      - name: Attach the same npm archive and standalone Wasm to GitHub
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          VERSION="${GITHUB_REF_NAME#v}"
-          # The CHANGELOG.md section of this version becomes the release notes.
-          awk -v version="$VERSION" '
-            $0 ~ "^## " { if (found) exit; found = index($0, version) > 0; next }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
-          PRERELEASE=""
-          case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
-          if [ -s release-notes.md ]; then
-            gh release create "$GITHUB_REF_NAME" --notes-file release-notes.md $PRERELEASE
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # A retry may find an existing release. Preserve published files.
+            mkdir "$RUNNER_TEMP/downloads"
+            assets="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+            for file in release/*; do
+              name="${file##*/}"
+              if grep -Fqx "$name" <<< "$assets"; then
+                gh release download "$GITHUB_REF_NAME" --pattern "$name" --dir "$RUNNER_TEMP/downloads"
+                cmp "$file" "$RUNNER_TEMP/downloads/$name"
+              else
+                gh release upload "$GITHUB_REF_NAME" "$file"
+              fi
+            done
           else
-            gh release create "$GITHUB_REF_NAME" --generate-notes $PRERELEASE
+            flags=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}" release/*
           fi

@@ -1,0 +1,140 @@
+namespace htmlparser;
+
+priv fn charset(s: str) -> str {
+    let pos = s.find("charset") catch { std.NotFound { .. } => return "" }
+    let i = skip_space(s,pos+7)
+    if i == s.len() || s.byte(i) != 61 { return "" }
+    i = skip_space(s,i+1)
+    if i < s.len() && (s.byte(i) == 34 || s.byte(i) == 39) { i += 1 }
+    let start = i
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(alpha(c) || (c >= 48 && c <= 57) || c == 45 || c == 95) { break }
+        i += 1
+    }
+    s[start..i].clone()
+}
+
+priv fn sniff(bytes: [u8]) -> str {
+    let end = if bytes.len() < 1024 { bytes.len() } else { 1024 }
+    let s = lower(std.text.from_utf8_lossy(bytes[0..end]))
+    let i: u64 = 0
+    while i < s.len() {
+        if matches(s,i,"<!--") { i = skip_declaration(s,i) }
+        else if matches(s,i,"<meta") {
+            let stop = s.find_from(">",i) ?? s.len()
+            let label = charset(s[i..stop].clone())
+            if one_of(label," utf-16 utf-16le utf-16be ") { return "utf-8" }
+            if label != "" { return label }
+            i = stop
+        } else { i += 1 }
+    }
+    ""
+}
+
+priv fn decode_bytes(input: [u8], opts: Options) -> str {
+    let n = input.len()
+    let label = lower(opts.encoding.trim())
+    if n >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        return std.text.from_utf8_lossy(input[3..n])
+    }
+    if label.is_empty() { label = charset(lower(opts.content_type)) }
+    let i: u64 = 0
+    if n >= 2 && ((input[0] == 255 && input[1] == 254) || (input[0] == 254 && input[1] == 255)) {
+        label = if input[0] == 255 { "utf-16le" } else { "utf-16be" }
+        i = 2
+    }
+    if label.is_empty() { label = sniff(input) }
+    decode_label(input[i..n],label)
+}
+
+priv fn decode_label(input: [u8], label: str) -> str {
+    if one_of(label," utf-16 utf-16be utf-16le ") {
+        let i: u64 = 0
+        let n = input.len()
+        let words: Vec<u16> = []
+        while i + 1 < n {
+            let a = input[i].to_u16()
+            let b = input[i+1].to_u16()
+            words.push(if label == "utf-16be" { a*256+b } else { b*256+a })
+            i += 2
+        }
+        if i < n { words.push(65533) }
+        return std.utf16.utf16_to_utf8_lossy(words.view_of())
+    }
+    if one_of(label," iso-8859-1 iso8859-1 latin1 latin-1 us-ascii windows-1252 cp1252 ascii ") {
+        let table: Vec<u32> = [8364,129,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,141,381,143,144,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,157,382,376]
+        let result = ""
+        for c in input {
+            let scalar = if c >= 128 && c < 160 { table[c.to_u64()-128] } else { c.to_u32() }
+            result.push(std.text.from_scalar(scalar))
+        }
+        return result
+    }
+    std.text.from_utf8_lossy(input)
+}
+
+// Sniff once, then carry only an incomplete code point between reads.
+pub struct Decoder {
+    label: str = "", prefix: std.bytes.Bytes = std.bytes.Bytes.new(),
+    ready: bool = false, skip: u64 = 0,
+}
+
+priv fn Decoder.detect(mut d: Decoder, opts: Options, final: bool) {
+    let b = d.prefix.view_of()
+    let n = b.len()
+    if !opts.bytes { d.label = "utf-8"; d.ready = true; return }
+    if n < 3 && !final { return }
+    d.label = lower(opts.encoding.trim())
+    if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 {
+        d.label = "utf-8"
+        d.skip = 3
+    } else if n >= 2 && ((b[0] == 255 && b[1] == 254) || (b[0] == 254 && b[1] == 255)) {
+        d.label = if b[0] == 255 { "utf-16le" } else { "utf-16be" }
+        d.skip = 2
+    } else if d.label.is_empty() {
+        d.label = charset(lower(opts.content_type))
+        if d.label.is_empty() {
+            if n < 1024 && !final { return }
+            d.label = sniff(b)
+        }
+    }
+    d.ready = true
+}
+
+priv fn prefix_end(bytes: [u8], label: str, final: bool) -> u64 {
+    let n = bytes.len()
+    if final || n == 0 { return n }
+    if one_of(label," utf-16 utf-16le utf-16be ") {
+        let end = n-n%2
+        if end < 2 { return end }
+        let high = bytes[if label == "utf-16be" { end-2 } else { end-1 }]
+        return if high >= 216 && high < 220 { end-2 } else { end }
+    }
+    if one_of(label," iso-8859-1 iso8859-1 latin1 latin-1 us-ascii windows-1252 cp1252 ascii ") { return n }
+    let i = n-1
+    while i > 0 && n-i < 4 && (bytes[i] & 192) == 128 { i -= 1 }
+    let c = bytes[i]
+    if c >= 194 && c <= 244 && i+std.text.scalar_len(c) > n { return i }
+    n
+}
+
+pub fn Decoder.decode(mut d: Decoder, bytes: [u8], options: Options, final: bool) -> str {
+    // Complete UTF-8 fragments can be decoded from the input window.
+    if d.ready && d.prefix.len() == 0 && d.skip == 0 &&
+        prefix_end(bytes,d.label,final) == bytes.len() {
+        return decode_label(bytes,d.label)
+    }
+    d.prefix.push_bytes(bytes)
+    if !d.ready { d.detect(options,final) }
+    if !d.ready { return "" }
+    let b = d.prefix.view_of()
+    let start = d.skip
+    let end = start+prefix_end(b[start..b.len()],d.label,final)
+    let result = decode_label(b[start..end],d.label)
+    let tail = std.bytes.Bytes.new()
+    if end < b.len() { tail.push_bytes(b[end..b.len()]) }
+    d.prefix = tail
+    d.skip = 0
+    result
+}

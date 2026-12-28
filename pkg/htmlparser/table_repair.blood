@@ -1,0 +1,247 @@
+namespace htmlparser;
+
+// A later text run or stray element in a row can precede the entire table.
+// Link events by index until the outer table ends. Each nested table keeps
+// its own insertion point. No raw HTML, second tokenization or recursion.
+pub struct TableBuffer {
+    events: Vec<TableEvent> = [], attrs: Vec<Attrs> = [], tail: u64 = 0, levels: Vec<TableLevel> = [],
+}
+
+pub struct TableEvent {
+    kind: u32 = DECL, data: str = "", attr_index: u64 = 0,
+    offset: u64 = 0, next: u64 = 0, foster: bool = false, interrupt: u64 = 0,
+}
+
+pub struct TableLevel {
+    pending_tags: Vec<str> = [], resume: bool = false, cell_name: str = "", section: str = "",
+    before: u64, cell: bool = false, columns: bool = false, select: bool = false, special: str = "", misplaced: u64 = 0,
+}
+
+priv fn append_table(mut b: TableBuffer, move e: TableEvent) {
+    let n = b.events.len()
+    let after = n-1
+    if e.foster {
+        let i = b.levels.len()-1
+        after = b.levels[i].before
+        b.levels[i].before = n
+    } else {
+        after = b.tail
+        b.tail = n
+    }
+    e.next = b.events[after].next
+    b.events[after].next = n
+    b.events.push(e)
+}
+
+priv fn declaration(mut p: Page, opts: Options, stack: Vec<Frame>) {
+    if p.run.active { finish_text_run(mut p,opts,text_scope(stack)) }
+    p.strip_lf = false
+    p.last_text = false
+    if !p.tables.levels.is_empty() { append_table(mut p.tables,TableEvent {}) }
+    else if !p.adoption.events.is_empty() { p.adoption.events.push(PendingBlockEvent {}) }
+}
+
+priv fn report_source(mut p: Page, code: str, start: u64, size: u64) {
+    p.diagnostics.push(Diagnostic {code:code.clone(),start_byte:start,end_byte:start+size})
+}
+
+priv fn table_parent(stack: Vec<Frame>) -> bool {
+    !stack.is_empty() && one_of(stack[stack.len()-1].tag," table thead tbody tfoot tr colgroup ")
+}
+
+priv fn table_content(raw: str) -> bool {
+    if raw.contains("&") { !html_space_only(html.decode_entities(raw)) } else { !html_space_only(raw) }
+}
+
+priv fn source_text(mut p: Page, opts: Options, mut stack: Vec<Frame>, raw: str, kind: u32, offset: u64) {
+    if reports(opts) && !opts.repair_html && table_parent(stack) && table_content(raw) {
+        report_source(mut p,"misplaced-table-content",offset,raw.len())
+    }
+    let n = p.tables.levels.len()
+    if n == 0 && !stack.is_empty() && stack[stack.len()-1].template_mode == .Columns {
+        let white = skip_space(raw,0)
+        if white > 0 { text_event(mut p,opts,mut stack,.Html,raw[0..white]) }
+        return
+    }
+    if n > 0 {
+        if p.tables.levels[n-1].columns {
+            let white = skip_space(raw,0)
+            if white > 0 { append_table(mut p.tables,TableEvent {kind,data:raw[0..white].clone(),offset}) }
+            if white == raw.len() { return }
+            p.tables.levels[n-1].columns = false
+            append_table(mut p.tables,TableEvent {kind:CLOSE,data:"colgroup"})
+            source_text(mut p,opts,mut stack,raw[white..raw.len()],kind,offset+white)
+            return
+        }
+        let level = p.tables.levels[n-1]
+        let foster = level.select || (!level.cell && level.special.is_empty() && (level.misplaced > 0 || table_content(raw)))
+        if reports(opts) && foster && level.misplaced == 0 { report_source(mut p,"misplaced-table-content",offset,raw.len()) }
+        append_table(mut p.tables,TableEvent {kind,data:raw.clone(),foster,offset})
+    } else if !p.adoption.events.is_empty() {
+        append_pending(mut p.adoption,raw.clone(),kind,offset,p.merge_foster)
+    } else if kind == htmltokens.CDATA {
+        let text = raw.replace("\r\n","\n").replace("\r","\n")
+        if opts.repair_html && text.contains("\u{0}") { text = text.replace("\u{0}","�") }
+        text_event(mut p,opts,mut stack,.Cdata,text)
+    } else {
+        text_event(mut p,opts,mut stack,.Html,raw)
+    }
+}
+
+priv fn html_space_only(s: str) -> bool { skip_space(s,0) == s.len() }
+
+priv fn table_foster(mut level: TableLevel, tag: str, kind: u32, a: Attrs) -> bool {
+    if level.select {
+        if tag == "select" { level.select = false }
+        return true
+    }
+    if !level.special.is_empty() {
+        if kind == CLOSE && tag == level.special { level.special = "" }
+        return false
+    }
+    if one_of(tag," caption td th tr tbody thead tfoot col colgroup ") {
+        if kind == CLOSE {
+            if tag == "col" || tag == "colgroup" && !level.columns { return false }
+            if one_of(tag," td th caption ") && tag != level.cell_name { return false }
+            if one_of(tag," thead tbody tfoot ") && tag != level.section { return false }
+        }
+        if one_of(tag," thead tbody tfoot ") {
+            level.section = if kind == CLOSE { "" } else { tag.clone() }
+        } else if kind != CLOSE && one_of(tag," tr td th ") && level.section.is_empty() { level.section = "tbody" }
+        level.columns = kind != CLOSE && (tag == "colgroup" || tag == "col")
+        level.cell = kind != CLOSE && (tag == "td" || tag == "th" || tag == "caption")
+        level.cell_name = if level.cell { tag.clone() } else { "" }
+        level.resume = false
+        level.pending_tags.clear()
+        level.misplaced = 0
+        return false
+    }
+    if level.cell { return false }
+    if tag == "select" && kind != CLOSE { level.select = true; return true }
+    if level.misplaced > 0 && one_of(tag," style script template ") { return true }
+    if kind == CLOSE && (tag == "br" || tag == "p") && level.misplaced == 0 { return true }
+    if one_of(tag," style script template ") {
+        if kind != CLOSE { level.special = tag.clone() }
+        return false
+    }
+    if tag == "form" || (tag == "input" && std.text.eq_ignore_ascii_case(attr(a,"type"),"hidden")) { return false }
+    if kind == CLOSE {
+        if level.misplaced == 0 { return false }
+        let i = level.pending_tags.len()
+        while i > 0 {
+            i -= 1
+            if level.pending_tags[i] == tag {
+                let crossed_block = false
+                for j in i+1..level.pending_tags.len() {
+                    if adoption_block(level.pending_tags[j]) { crossed_block = true }
+                    if formatting_tag(level.pending_tags[j]) { level.resume = true }
+                }
+                if crossed_block && formatting_tag(tag) { let _ = level.pending_tags.remove(i) ?? return true }
+                else { level.pending_tags.truncate(i) }
+                break
+            }
+        }
+    } else if !void_tag(tag) { level.pending_tags.push(tag.clone()) }
+    else if level.resume { level.pending_tags.push("") }
+    level.misplaced = level.pending_tags.len()
+    true
+}
+
+priv fn queue_tag(mut p: Page, opts: Options, mut stack: Vec<Frame>, kind: u32, move tag: str, move a: Attrs, offset: u64) {
+    let n = p.tables.levels.len()
+    let foster = false
+    if n > 0 && kind == CLOSE && tag == "template" && p.tables.levels[n-1].special.is_empty() &&
+        !stack.is_empty() && stack[stack.len()-1].scope.template {
+        flush_table(mut p,opts,mut stack)
+        deliver_tag(mut p,opts,mut stack,kind,tag,a,offset)
+        return
+    }
+    if n > 0 && p.tables.levels[n-1].select &&
+        (tag == "table" || table_part(tag) || (kind != CLOSE && one_of(tag," select input keygen textarea "))) {
+        append_table(mut p.tables,TableEvent {kind:CLOSE,data:"select",foster:true})
+        p.tables.levels[n-1].select = false
+        if tag == "select" { return }
+    }
+    if tag == "table" && kind != CLOSE && n > 0 && !p.tables.levels[n-1].cell && p.tables.levels[n-1].special.is_empty() {
+        queue_tag(mut p,opts,mut stack,CLOSE,"table",Attrs {},offset)
+        n = p.tables.levels.len()
+    }
+    if tag == "table" {
+        if kind == CLOSE {
+            let _ = p.tables.levels.pop() ?? return
+        } else {
+            if n == 0 {
+                if !stack.is_empty() && stack[stack.len()-1].scope.open & IN_P != 0 {
+                    close_to(mut p,opts,mut stack,"p"," li ul ol dl button table th td ")
+                }
+                p.tables.events.push(TableEvent {})
+            }
+            p.tables.levels.push(TableLevel {before:p.tables.tail})
+        }
+    } else {
+        let depth = p.tables.levels[n-1].misplaced
+        let direct = depth == 0
+        foster = table_foster(mut p.tables.levels[n-1],tag,kind,a)
+        if depth > 0 && !foster && p.tables.levels[n-1].misplaced == 0 {
+            append_table(mut p.tables,TableEvent {foster:true,interrupt:depth})
+        }
+        if reports(opts) && foster && direct { report_source(mut p,"misplaced-table-content",offset,tag.len()) }
+    }
+    let attr_index: u64 = 0
+    if !a.entries.is_empty() || a.source_id != 0 {
+        p.tables.attrs.push(a)
+        attr_index = p.tables.attrs.len()
+    }
+    append_table(mut p.tables,TableEvent {kind,data:tag,attr_index,offset,foster})
+    if p.tables.levels.is_empty() { flush_table(mut p,opts,mut stack) }
+}
+
+priv fn flush_table(mut p: Page, opts: Options, mut stack: Vec<Frame>) {
+    let saved = std.mem.replace(mut p.tables,TableBuffer {})
+    let i = saved.events[0].next
+    let foster = false
+    while i != 0 {
+        let e = std.mem.replace(mut saved.events[i],TableEvent {})
+        i = e.next
+        if e.foster && !foster {
+            if !p.adoption.events.is_empty() { flush_adoption(mut p,opts,mut stack) }
+            p.foster_floor = stack.len()
+            foster = true
+        }
+        if foster && (!e.foster || e.interrupt > 0) {
+            // Inline elements may be reconstructed on the next fostered
+            // run or after the table, but never wrap the table itself.
+            if !p.adoption.events.is_empty() { flush_adoption(mut p,opts,mut stack) }
+            let counts: Map<str,u64> = Map.new()
+            while stack.len() > p.foster_floor {
+                let frame = stack.pop() ?? break
+                if formatting_tag(frame.tag) { remember_inline(mut p.formatting,mut counts,frame) }
+                if formatting_marker(frame.tag) {
+                    // Popping an unclosed object, applet or marquee as part
+                    // of clearing the table stack leaves its formatting
+                    // marker active. A following anchor cannot reach past it.
+                    let k = p.foster_floor
+                    while k > 0 && stack[k-1].scope.open & IN_A != 0 {
+                        k -= 1
+                        if formatting_marker(stack[k].tag) { break }
+                        stack[k].scope.open -= IN_A
+                    }
+                }
+                leave(mut p,opts,mut frame)
+            }
+            if !e.foster { p.foster_floor = 0; foster = false }
+        }
+        if e.interrupt > 0 {
+            continue
+        } else if e.kind == TEXT || e.kind == htmltokens.CDATA {
+            p.merge_foster = e.foster
+            source_text(mut p,opts,mut stack,e.data,e.kind,e.offset)
+            p.merge_foster = false
+        } else if e.kind == DECL { declaration(mut p,opts,stack) }
+        else {
+            let attrs = if e.attr_index == 0 { Attrs {} }
+                else { std.mem.replace(mut saved.attrs[e.attr_index-1],Attrs {}) }
+            deliver_tag(mut p,opts,mut stack,e.kind,e.data,attrs,e.offset)
+        }
+    }
+}

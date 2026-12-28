@@ -1,0 +1,180 @@
+namespace htmlparser;
+
+@derive(std.Json)
+@std.Json(rename_all:"camelCase")
+pub struct TransformRule {
+    selector: str, remove: bool = false, unwrap: bool = false,
+    set_attributes: Map<str,str> = Map.new(), remove_attributes: Vec<str> = [],
+    replace_text: Option<str> = .None,
+}
+
+@derive(Copy)
+pub struct InvalidTransform {}
+
+pub struct Edit {
+    rule: Rule, remove: bool, unwrap: bool, keys: Vec<str> = [],
+    append: str = "", text: Option<str> = .None,
+}
+
+pub struct Transformer {
+    view: Projection, edits: Vec<Edit> = [],
+    feed: htmltokens.Feed = htmltokens.Feed {}, tape: Vec<u32> = [], status: i32 = 0,
+}
+
+// Compile names, selectors and escaped replacement bytes once. Rule order
+// is significant: the first match wins and selectors see the source tree.
+pub fn transformer(rules: Vec<TransformRule>) -> Transformer fails { InvalidSelector, InvalidTransform } {
+    let base = std.url.parse("https://localhost/") ?? fail InvalidTransform {}
+    let page = Page {base:base,site:"",original:""}
+    let w = Transformer {view:Projection {page:page,options:Options {url:""}}}
+    for r in rules {
+        let rule = compile_rule(r.selector,"",.Select) ?? fail InvalidSelector {}
+        w.view.page.typed_positions = w.view.page.typed_positions || rule.typed
+        let edit = Edit {rule:rule,remove:r.remove,unwrap:r.unwrap}
+        if r.replace_text is .Some(text) { edit.text = .Some(html.escape_text(text)) }
+        for key in r.remove_attributes {
+            if !html.is_valid_attr_name(key) { fail InvalidTransform {} }
+            edit.keys.push(lower(key))
+        }
+        for key in r.set_attributes.keys_view() {
+            if !html.is_valid_attr_name(key) || edit.keys.contains(lower(key)) { fail InvalidTransform {} }
+            edit.keys.push(lower(key))
+            edit.append.push(" ")
+            edit.append.push(key)
+            edit.append.push("=\"")
+            edit.append.push(html.escape_attr(field(r.set_attributes,key)))
+            edit.append.push("\"")
+        }
+        let changes = !edit.keys.is_empty() || edit.text.is_some()
+        if (r.remove && r.unwrap) || changes == (r.remove || r.unwrap) { fail InvalidTransform {} }
+        w.edits.push(edit)
+    }
+    w
+}
+
+pub fn Transformer.push(mut w: Transformer, chunk: str, final: bool) {
+    w.feed.push(chunk,final)
+    if w.feed.failed { w.status = -2 }
+}
+
+priv fn edited_tag(mut out: str, feed: htmltokens.Feed, t: htmltokens.Token, tape: [u32], e: Edit) {
+    let src = feed.src
+    let pos = feed.begin
+    let unquoted = false
+    let i: u64 = 4
+    while i < tape.len() {
+        let key = tape[i].to_u64()
+        let end = tape[i+1].to_u64()
+        if e.keys.contains(normalized_name(src[key..end].clone())) {
+            let from = key
+            while from > pos && space(src.byte(from-1)) { from -= 1 }
+            out.push(src[pos..from])
+            let eq = skip_space(src,end)
+            pos = end
+            if eq < t.after && src.byte(eq) == 61 {
+                pos = tape[i+3].to_u64()
+                let start = skip_space(src,eq+1)
+                if start < t.after && (src.byte(start) == 34 || src.byte(start) == 39) { pos += 1 }
+            }
+        } else {
+            // A malformed tag can omit whitespace after a quoted value.
+            // Dropping that value must never merge the remaining fields.
+            if pos == key { out.push(" ") }
+            let start = tape[i+2].to_u64()
+            unquoted = start < tape[i+3].to_u64() && src.byte(start-1) != 34 && src.byte(start-1) != 39
+        }
+        i += 4
+    }
+    let suffix = if t.kind == EMPTY { t.after-2 } else { t.after-1 }
+    out.push(src[pos..suffix])
+    if !e.append.is_empty() {
+        let first = if pos < suffix && space(src.byte(suffix-1)) { 1u64 } else { 0u64 }
+        out.push(e.append[first..e.append.len()])
+    }
+    // A slash directly after an unquoted value would become part of it.
+    if e.append.is_empty() && unquoted && pos == suffix && t.kind == EMPTY { out.push(" ") }
+    out.push(src[suffix..t.after])
+}
+
+priv fn transform_start(mut w: Transformer, mut out: str, t: htmltokens.Token, move name: str) {
+    let info = classify(name)
+    implied(mut w.view.page,w.view.options,mut w.view.stack,name,info,t.start)
+    let n = w.view.stack.len()
+    let parent = if n == 0 { Scope {} } else { w.view.stack[n-1].scope }
+    let a = Attrs {}
+    let i: u64 = 4
+    while i < w.tape.len() {
+        let key = normalized_name(w.feed.src[w.tape[i].to_u64()..w.tape[i+1].to_u64()].clone())
+        if !a.contains(key) {
+            let value = w.feed.src[w.tape[i+2].to_u64()..w.tape[i+3].to_u64()].clone()
+            a.append(key,decoded_attribute(value))
+        }
+        i += 4
+    }
+    let mode = frame_space(w.view.stack,name,a)
+    let empty = if mode == .Html { info.void_element } else { t.kind == EMPTY }
+    let f = Frame {tag:name,info:info,scope:parent,attrs:a,space_kind:mode}
+    f.scope.head = f.scope.head || f.tag == "head"
+    if !parent.skipped {
+        sibling_position(mut w.view.page.root,mut w.view.stack,mut f,w.view.page.typed_positions)
+        f.capture = true
+        let matched = false
+        for e in w.edits {
+            if !matches_rule(e.rule,w.view.stack,f) { continue }
+            matched = true
+            f.capture = !e.remove && !e.unwrap
+            f.scope.skipped = e.remove || e.text.is_some()
+            if (e.unwrap && info.text_mode) || (e.text.is_some() && (empty || (info.text_mode && f.tag != "textarea" && f.tag != "title"))) {
+                w.status = -5
+                return
+            }
+            if f.capture {
+                if e.keys.is_empty() { out.push(w.feed.src[w.feed.begin..t.after]) }
+                else { edited_tag(mut out,w.feed,t,w.tape.view_of(),e) }
+                if e.text is .Some(text) { out.push(text) }
+            }
+            break
+        }
+        if !matched { out.push(w.feed.src[w.feed.begin..t.after]) }
+    }
+    if !empty {
+        f.scope.open |= info.opens
+        w.view.stack.push(f)
+    }
+}
+
+// Drain to None before the next push. Yield at token boundaries so repeated
+// edits can't inflate a small input fragment into an unbounded output batch.
+pub fn Transformer.next(mut w: Transformer) -> Option<str> {
+    if w.status != 0 { return .None }
+    let out = ""
+    while out.len() < 32768 {
+        w.tape.clear()
+        let .Some(t) = w.feed.next_records(mut w.tape,WORD_LIMIT) else { break }
+        let n = w.view.stack.len()
+        let emit = n == 0 || !w.view.stack[n-1].scope.skipped
+        if t.kind == OPEN || t.kind == EMPTY {
+            let name = normalized_name(w.feed.src[t.start..t.end].clone())
+            transform_start(mut w,mut out,t,name)
+            if w.status != 0 { return .None }
+            continue
+        }
+        if t.kind == CLOSE {
+            let name = normalized_name(w.feed.src[t.start..t.end].clone())
+            let j = n
+            while j > 0 {
+                j -= 1
+                if w.view.stack[j].tag == name || (w.view.stack[j].info.heading && is_heading(name)) {
+                    emit = w.view.stack[j].capture
+                    w.view.stack.truncate(j)
+                    break
+                }
+                if w.view.stack[j].tag == "template" { break }
+            }
+        }
+        if emit { out.push(w.feed.src[w.feed.begin..t.after]) }
+    }
+    if w.feed.failed { w.status = -2; return .None }
+    if out.is_empty() { return .None }
+    .Some(out)
+}

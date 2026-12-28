@@ -1,14 +1,18 @@
 {
   "name": "@citation-media/html-parser",
-  "version": "0.9.0",
-  "description": "HTML parser for any JavaScript runtime: links, images, resources, metadata, JSON-LD, styles, hydration, forms, and text in one pass without a DOM, with Markdown from mdream.",
+  "version": "0.10.0",
+  "description": "A streaming HTML parser in Blood and WebAssembly for structured data, Markdown, HTML rewrites and editable syntax trees.",
   "keywords": [
+    "ast",
+    "blood",
     "cloudflare-workers",
     "html",
-    "mdream",
+    "markdown",
     "parser",
     "scraping",
-    "seo"
+    "seo",
+    "streaming",
+    "webassembly"
   ],
   "homepage": "https://github.com/Citation-Media/html-parser#readme",
   "bugs": "https://github.com/Citation-Media/html-parser/issues",
@@ -19,46 +23,60 @@
   },
   "files": [
     "dist",
+    "docs",
+    "licenses",
+    "LICENSE",
     "README.md",
-    "LICENSE"
+    "CHANGELOG.md"
   ],
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#parser-module": {
+      "workerd": "./dist/worker.js",
+      "node": "./dist/node.js",
+      "default": "./dist/browser.js"
+    }
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./parser.wasm": {
+      "types": "./dist/parser.wasm.d.ts",
+      "default": "./dist/parser.wasm"
     }
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "check": "ultracite check && npm run typecheck",
+    "bench": "npm run build && node bench/ast.mjs",
+    "build": "node scripts/build.mjs",
+    "check": "blood check --frozen && blood lint --frozen && ultracite check && npm run typecheck",
     "fix": "ultracite fix",
     "prepare": "npm run build",
-    "prepublishOnly": "npm run check && npm test",
+    "prepublishOnly": "npm run check && npm test && npm run test:blood",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "unhead": "~3.4.2"
+    "test:blood": "blood test --frozen && blood test --frozen --engine native --release",
+    "typecheck": "tsc --noEmit",
+    "release:prepare": "npm run build && npm run release:check",
+    "release:check": "npm run check && npm test && npm run test:blood && bash scripts/test-git.sh && node scripts/release.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.22.0",
     "@cloudflare/workers-types": "5.20260929.1",
-    "@mdream/js": "2.0.3",
+    "binaryen": "134.0.0",
+    "esbuild": "0.28.1",
     "oxfmt": "0.68.0",
     "oxlint": "1.83.0",
     "typescript": "6.0.3",
     "ultracite": "7.12.0",
-    "vitest": "4.1.11"
-  },
-  "peerDependencies": {
-    "@mdream/js": "^2.0.3"
+    "vitest": "4.1.11",
+    "wrangler": "4.124.0"
   },
   "engines": {
     "node": ">=22"

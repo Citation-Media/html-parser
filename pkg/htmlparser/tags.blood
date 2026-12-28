@@ -1,0 +1,165 @@
+namespace htmlparser;
+
+// An inherited byte tracks the eight names needed for implied ends.
+// The tag table supplies the bit on lookup. Popping a frame restores
+// all enclosing scopes, including after an implicit close.
+priv const IN_P: u8 = 1
+priv const IN_LI: u8 = 2
+priv const IN_A: u8 = 4
+priv const IN_OPTION: u8 = 8
+priv const IN_SELECT: u8 = 16
+priv const IN_TR: u8 = 32
+priv const IN_TD: u8 = 64
+priv const IN_TH: u8 = 128
+
+@derive(Copy)
+pub struct TagInfo {
+    opens: u8 = 0,
+    block: bool = false, heading: bool = false, void_element: bool = false,
+    raw: bool = false, text_mode: bool = false, head_element: bool = false, skip: bool = false,
+    group_end: bool = false, media: bool = false, closes_p: bool = false, field: bool = false,
+}
+
+// Lowercase ASCII letters and heading digits fit in five bits each.
+// A leading one preserves the length. Compare the entire key on lookup,
+// including on a hash collision. Custom names need no per-page storage.
+@overflow(wrap)
+priv fn tag_key(s: [u8]) -> u64 {
+    if s.len() > 10 { return 0 }
+    let key = 1u64
+    for i in 0..s.len() {
+        let b = s[i]
+        let code = if b >= 97 && b <= 122 { b-97 }
+            else if b >= 49 && b <= 54 { b-23 }
+            else { return 0 }
+        key = (key << 5) | code.to_u64()
+    }
+    key
+}
+
+@overflow(wrap)
+priv fn tag_slot(key: u64) -> u64 {
+    (key * 11400714819323198485u64) >> 57
+}
+
+// Pool the spellings at compile time. A pair of small offsets per slot
+// keeps the table within the same initial Wasm page as the tag flags.
+priv struct TagTable {
+    keys: [u64;128], values: [TagInfo;128],
+    spans: [(u16,u16);128], names: str = "",
+}
+
+priv fn register_tags(mut t: TagTable, names: [str], info: TagInfo) {
+    for name in names {
+        let k = tag_key(name)
+        assert(k > 0)
+        let at = tag_slot(k)
+        while t.keys[at] != 0 {
+            assert(t.keys[at] != k)
+            at = (at+1)&127
+        }
+        t.keys[at] = k
+        let start = t.names.len().to_u16()
+        t.names.push(name)
+        t.spans[at] = (start,t.names.len().to_u16())
+        t.values[at] = info
+        t.values[at].opens = match name {
+            "p" => IN_P
+            "li" => IN_LI
+            "a" => IN_A
+            "option" => IN_OPTION
+            "select" => IN_SELECT
+            "tr" => IN_TR
+            "td" => IN_TD
+            "th" => IN_TH
+            _ => 0
+        }
+    }
+}
+
+priv fn tag_table() -> TagTable {
+    let t = TagTable {keys:[0;128], values:[TagInfo {};128], spans:[(0,0);128]}
+    register_tags(mut t,["a"],TagInfo {})
+    register_tags(mut t,["address","article","aside","blockquote","details","dialog","dir","div","dl","fieldset","figcaption","figure","footer","form","header","li","main","menu","nav","ol","p","pre","search","section","summary","table","ul"],TagInfo {block:true, closes_p:true})
+    register_tags(mut t,["area","col","keygen","param","wbr"],TagInfo {void_element:true})
+    register_tags(mut t,["audio","object","video"],TagInfo {media:true})
+    register_tags(mut t,["base","link","meta"],TagInfo {void_element:true, head_element:true})
+    register_tags(mut t,["br","img"],TagInfo {block:true, void_element:true})
+    register_tags(mut t,["button","caption"],TagInfo {block:true, group_end:true})
+    register_tags(mut t,["center"],TagInfo {closes_p:true})
+    register_tags(mut t,["colgroup","optgroup","tbody","tfoot","thead"],TagInfo {group_end:true})
+    register_tags(mut t,["dd","dt"],TagInfo {block:true, group_end:true, closes_p:true})
+    register_tags(mut t,["embed","source","track"],TagInfo {void_element:true, media:true})
+    register_tags(mut t,["h1","h2","h3","h4","h5","h6"],TagInfo {block:true, heading:true, closes_p:true})
+    register_tags(mut t,["hr"],TagInfo {block:true, void_element:true, closes_p:true})
+    register_tags(mut t,["iframe","noembed","noframes","plaintext","xmp"],TagInfo {text_mode:true})
+    register_tags(mut t,["input"],TagInfo {block:true, void_element:true, field:true})
+    register_tags(mut t,["label","legend","option","td","th","tr"],TagInfo {block:true})
+    register_tags(mut t,["noscript","script","style","title"],TagInfo {raw:true, text_mode:true, head_element:true, skip:true})
+    register_tags(mut t,["select"],TagInfo {block:true, field:true})
+    register_tags(mut t,["svg","template"],TagInfo {skip:true})
+    register_tags(mut t,["textarea"],TagInfo {block:true, text_mode:true, field:true})
+    register_tags(mut t,["b","body","code","del","em","head","html","i","s","span","strike","strong"],TagInfo {})
+    t
+}
+
+priv const TAG_TABLE: TagTable = tag_table()
+priv const TAG_KEYS: [u64;128] = TAG_TABLE.keys
+priv const TAG_VALUES: [TagInfo;128] = TAG_TABLE.values
+
+priv const TAG_NAMES: str = TAG_TABLE.names
+priv const TAG_SPANS: [(u16,u16);128] = TAG_TABLE.spans
+
+priv fn known_tag(at: u64) -> str {
+    let (start,end) = TAG_SPANS[at]
+    TAG_NAMES[start.to_u64()..end.to_u64()].clone()
+}
+
+priv fn find_tag(tag: [u8]) -> u64 {
+    let k = tag_key(tag)
+    if k == 0 { return TAG_KEYS.len() }
+    let at = tag_slot(k)
+    while TAG_KEYS[at] != 0 {
+        if TAG_KEYS[at] == k { return at }
+        at = (at+1)&127
+    }
+    TAG_KEYS.len()
+}
+
+priv fn classify(tag: str) -> TagInfo {
+    let at = find_tag(tag)
+    if at < TAG_KEYS.len() { TAG_VALUES[at] } else { TagInfo {} }
+}
+
+priv fn void_tag(tag: str) -> bool { classify(tag).void_element }
+
+@derive(Copy)
+pub struct LayoutHints {
+    skip: bool = false, fixed: bool = false, carousel: bool = false,
+}
+
+priv fn layout_hints(name: str, classes: bool) -> LayoutHints {
+    if name.len() < 4 { return LayoutHints {} }
+    let s = lower(name)
+    let skip = classes && class_part(s, ["modal","drawer","offcanvas","off-canvas","popover","tooltip","sr-only","visually-hidden","screen-reader-text"])
+    let fixed = class_part(s.replace(":"," "), ["fixed","sticky"])
+    let carousel = has_part(s, ["carousel","slider","swiper","slick","splide","glide","owl-","flickity","marquee","ticker","scroller","embla","keen-slider","snap"])
+    LayoutHints { skip:skip, fixed:fixed, carousel:carousel }
+}
+
+priv fn class_hints(mut p: Page, cls: str) -> LayoutHints {
+    // Share the same key/index map implementation as links and images.
+    let saved = p.hints.get(cls) ?? 8
+    if saved < 8 {
+        let bits = saved
+        return LayoutHints {skip:bits&1 != 0,fixed:bits&2 != 0,carousel:bits&4 != 0}
+    }
+    let hints = layout_hints(cls,true)
+    if p.hints.len() < 256 && cls.len() <= 256 {
+        let bits: u64 = if hints.skip { 1 } else { 0 }
+        if hints.fixed { bits |= 2 }
+        if hints.carousel { bits |= 4 }
+        p.hints.insert(cls.clone(),bits)
+    }
+    hints
+}

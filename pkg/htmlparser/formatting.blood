@@ -1,0 +1,112 @@
+namespace htmlparser;
+
+// The live part of the list of active formatting elements already exists
+// on the extraction stack. Only store entries that got popped incidentally.
+// The last entry is the outermost one to reconstruct. A nonzero marker saves
+// the list across a cell or template without copying the earlier entries.
+pub struct Formatting {
+    tag: str = "", attrs: Attrs = Attrs {}, marker: u64 = 0,
+}
+
+priv fn formatting_tag(tag: str) -> bool {
+    tag.len() <= 6 && one_of(tag," a b big code em font i nobr s small strike strong tt u ")
+}
+
+priv fn formatting_marker(tag: str) -> bool {
+    tag.len() <= 8 && one_of(tag," applet caption marquee object td template th ")
+}
+
+priv fn formatting_start(list: Vec<Formatting>) -> u64 {
+    let i = list.len()
+    while i > 0 && list[i-1].marker == 0 { i -= 1 }
+    i
+}
+
+// Use length-delimited fields and sorted attribute names. Different quoting
+// and order do not make equivalent formatting elements distinct.
+priv fn format_key(tag: str, a: Attrs) -> str {
+    let key = tag.clone()
+    let keys = a.keys()
+    keys.sort_unstable()
+    for name in keys {
+        let value = a.entries[a.find(name)].value
+        key.push(" ")
+        std.text.push_u64(mut key,name.len())
+        key.push(":")
+        key.push(name)
+        std.text.push_u64(mut key,value.len())
+        key.push(":")
+        key.push(value)
+    }
+    key
+}
+
+// Limit reconstruction to the innermost three equivalent entries. A tiny
+// stack needs no index. On deep stacks count by key to avoid pairwise scans.
+priv fn remember_inline(mut list: Vec<Formatting>, mut counts: Map<str,u64>, f: Frame) {
+    if list.len() >= 3 {
+        if counts.is_empty() {
+            for i in formatting_start(list)..list.len() {
+                let key = format_key(list[i].tag,list[i].attrs)
+                let n = counts.get(key) ?? 0
+                counts.insert(key,n+1)
+            }
+        }
+        let key = format_key(f.tag,f.attrs)
+        let n = counts.get(key) ?? 0
+        if n >= 3 { return }
+        counts.insert(key,n+1)
+    }
+    list.push(Formatting {tag:f.tag.clone(),attrs:f.attrs.clone()})
+}
+
+priv fn remember_formatting(mut p: Page, stack: Vec<Frame>, depth: u64) {
+    let i = stack.len()
+    if i == depth+1 && p.formatting.is_empty() { return }
+    let counts: Map<str,u64> = Map.new()
+    while i > depth {
+        i -= 1
+        let f = stack[i]
+        if formatting_marker(f.tag) {
+            counts = Map.new()
+            let at = formatting_start(p.formatting)
+            if at > 0 && p.formatting[at-1].marker == i+1 {
+                p.formatting.truncate(at-1)
+            } else { p.formatting.truncate(at) }
+        } else if i > depth && f.space_kind == .Html && formatting_tag(f.tag) {
+            remember_inline(mut p.formatting,mut counts,f)
+        }
+    }
+}
+
+priv fn forget_formatting(mut p: Page, tag: str) -> bool {
+    if !formatting_tag(tag) { return false }
+    for i in formatting_start(p.formatting)..p.formatting.len() {
+        if p.formatting[i].tag == tag {
+            let _ = p.formatting.remove(i) ?? return false
+            return true
+        }
+    }
+    false
+}
+
+priv fn resume_formatting(mut p: Page, opts: Options, mut stack: Vec<Frame>, tag: str) {
+    let n = stack.len()
+    if tag.is_empty() {
+        if n > 0 && (stack[n-1].info.raw || one_of(stack[n-1].tag," iframe noembed noframes textarea table tbody tfoot thead tr colgroup ")) { return }
+    } else {
+        if one_of(tag," caption td template th ") {
+            p.formatting.push(Formatting {marker:n+1})
+            return
+        }
+        // Block and metadata starts do not trigger reconstruction. Text
+        // inside the new block will reconstruct with the correct parent.
+        if one_of(tag," address article aside base basefont bgsound blockquote body center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html iframe li link listing main menu meta nav noembed noframes noscript ol p param plaintext pre rb rp rt rtc script search section source style summary table tbody textarea tfoot thead title tr track ul ") { return }
+        if tag == "a" || tag == "nobr" { let _ = forget_formatting(mut p,tag) }
+    }
+    while !p.formatting.is_empty() && p.formatting[p.formatting.len()-1].marker == 0 {
+        let item = p.formatting.pop() ?? return
+        let info = classify(item.tag)
+        open_frame(mut p,opts,mut stack,item.tag,item.attrs,info,false,0)
+    }
+}

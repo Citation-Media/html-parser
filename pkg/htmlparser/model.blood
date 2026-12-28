@@ -1,0 +1,261 @@
+namespace htmlparser;
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Options {
+    ast: bool = false, implicit_tbody: bool = false, repair_html: bool = false, fragment_html: bool = false, diagnostics: bool = false,
+    detailed_diagnostics: bool = false, source_locations: bool = false,
+    markdown_include: str = "", markdown_exclude: str = "",
+    content_only: bool = false, keep_hidden: bool = false, exclude_layout: bool = false, markdown_max_length: u64 = 0,
+    selector_stats: bool = false, select_limit: u64 = 200,
+    template_only: bool = false, selector_hidden: Map<str,str> = Map.new(),
+    markup: bool = false,
+    remove: Remove = Remove {}, transforms: Vec<TransformRule> = [],
+    url: str,
+    rules: Map<str,std.json.Value> = Map.new(),
+    operation: str = "parse", origin: str = "", markdown: bool = false, main_only: bool = false,
+    encoding: str = "", content_type: str = "", bytes: bool = false,
+    attributes: Map<str,str> = Map.new(), resolved: str = "",
+    links: bool = false,
+    kinds: Option<Vec<str>> = .None,
+    downloads: bool = true,
+    images: bool = false,
+    resources: bool = false,
+    headings: bool = false,
+    meta: bool = false,
+    styles: bool = false,
+    ids: bool = false,
+    class_prefixes: Option<Vec<str>> = .None,
+    text: bool = false,
+    max_length: u64 = 100000,
+    positions: bool = false,
+    hidden: bool = false,
+    inline_code: bool = false,
+    hydration: bool = false,
+    structured_data: bool = false,
+    head: bool = false,
+    forms: bool = false,
+    context: str = "",
+    select: Option<Map<str, str>> = .None,
+    inspect: bool = false,
+    decisions: Vec<bool> = [],
+}
+
+// A bare AST and a Markdown-only result each have one writer. Any
+// additional collector needs the normal field order and context fallback.
+priv fn no_other_fields(o: Options) -> bool {
+    !o.text && !o.links && !o.images && !o.resources && !o.headings &&
+        !o.meta && !o.styles && !o.ids && !o.forms && !o.inline_code && !o.structured_data &&
+        !o.hydration && !o.head && !o.markup && !o.selector_stats && !reports(o) &&
+        !o.source_locations && !o.inspect && o.select.is_none() && o.class_prefixes.is_none() &&
+        o.context.is_empty()
+}
+
+priv fn can_compact_json(o: Options) -> bool {
+    o.ast && !o.repair_html && !o.fragment_html && !o.implicit_tbody && !o.markdown &&
+        (o.operation == "parse" || o.operation == "astJson") && no_other_fields(o)
+}
+
+@derive(std.Json)
+pub struct Link {
+    url: str, text: str, kind: str, resource: bool, count: u64 = 1,
+    @std.Json(omit_empty: true) rel: Option<str> = .None,
+    @std.Json(omit_empty: true) target: Option<str> = .None,
+    @std.Json(omit_empty: true) label: Option<str> = .None,
+    @std.Json(omit_empty: true) hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct Image {
+    url: str, alt: Option<str>, srcset: bool,
+    @std.Json(omit_empty: true) width: Option<str> = .None,
+    @std.Json(omit_empty: true) height: Option<str> = .None,
+    @std.Json(omit_empty: true) loading: Option<str> = .None,
+    @std.Json(omit_empty: true) sources: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) position: Option<str> = .None,
+    @std.Json(omit_empty: true) hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct Heading {
+    level: u64, text: str,
+    @std.Json(omit_empty: true) hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct Script {
+    attributes: Vec<str>, head: bool,
+    @std.Json(omit_empty: true) src: Option<str> = .None,
+    @std.Json(rename: "type", omit_empty: true) mime: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ResourceLink {
+    href: str, rel: str,
+    @std.Json(rename: "type", omit_empty: true) mime: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Resources {
+    scripts: Vec<Script> = [], frames: Vec<str> = [],
+    links: Vec<ResourceLink> = [], media: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct StyleBlock {
+    css: str,
+    @std.Json(omit_empty: true) id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StyleAttr { css: str, element: str }
+
+@derive(std.Json)
+pub struct Styles {
+    blocks: Vec<StyleBlock> = [],
+    attributes: Vec<StyleAttr> = [],
+    stylesheets: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Inline {
+    scripts: Vec<str> = [],
+    event_handlers: u64 = 0, javascript_urls: u64 = 0,
+    style_elements: u64 = 0, style_attributes: u64 = 0,
+    form_actions: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Selected {
+    @std.Json(rename:"sourceIndex",omit_empty:true) source_index: Option<u64> = .None,
+    tag: str, attributes: Map<str, str>, text: str = "",
+    @std.Json(omit_empty: true) hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct Field {
+    tag: str, required: bool,
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true) id: Option<str> = .None,
+    @std.Json(omit_empty: true) autocomplete: Option<str> = .None,
+    @std.Json(omit_empty: true) placeholder: Option<str> = .None,
+    @std.Json(omit_empty: true) label: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Form {
+    action: str, method: str, fields: Vec<Field> = [], buttons: Vec<str> = [],
+    @std.Json(omit_empty: true) id: Option<str> = .None,
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true) hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Island {
+    uid: str, component: str, client: str, props_bytes: u64, server_rendered: bool,
+    @std.Json(omit_empty: true) position: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Hydration {
+    framework: str = "", payload_bytes: u64 = 0, islands: Vec<Island> = [],
+}
+
+@derive(std.Json)
+pub struct Invalid { index: u64, error: str }
+
+@derive(std.Json)
+pub struct Structured { items: Vec<std.json.Value> = [], invalid: Vec<Invalid> = [] }
+
+@derive(std.Json)
+pub struct Visible { content: str = "", length: u64 = 0 }
+
+@derive(Copy)
+pub struct Scope {
+    default_hidden: bool = false, md_included: bool = false, md_excluded: bool = false, md_content: bool = false, template: bool = false,
+    open: u8 = 0, capture_depth: u64 = 0,
+    hidden: bool = false, invisible: bool = false, skipped: bool = false,
+    head: bool = false, svg: bool = false, pre: bool = false,
+    carousel: bool = false, fixed: bool = false, navigation: bool = false,
+    main: bool = false, collecting: bool = false, in_field: bool = false,
+}
+
+pub struct Frame {
+    space_kind: htmltokens.Space = .Html,
+    displaced_anchor: bool = false, released_form: bool = false, boundary: u64 = 0, template_mode: TemplateMode = .Initial,
+    info: TagInfo = TagInfo {}, previous_capture: u64 = 0,
+    tag: str, attrs: Attrs, scope: Scope, text: str = "", raw: RawCapture = RawCapture {},
+    selected_text: str = "", selected_done: bool = false,
+    capture: bool = false, starts_form: bool = false,
+    children: Siblings = Siblings {},
+    pos: u64 = 1, same: u64 = 1,
+    selected: Vec<(u64, u64)> = [], fields: Vec<(u64,u64)> = [],
+}
+
+@derive(Copy)
+pub struct Spot {
+    index: u64, island: bool, skipped: bool, carousel: bool, fixed: bool, text: u64, images: u64,
+}
+
+@derive(Copy,std.Json)
+pub struct Coverage { matched: u64 = 0, truncated: bool = false }
+
+pub struct SelectionGroup {
+    key: str, stats: Coverage = Coverage {}, items: Vec<Selected> = [],
+}
+
+@derive(Copy,std.Json)
+pub struct Markup { microdata: bool = false, rdfa: bool = false }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Diagnostic {
+    code: str, start_byte: u64, end_byte: u64,
+    @std.Json(omit_empty:true) line: Option<u64> = .None,
+    @std.Json(omit_empty:true) column_byte: Option<u64> = .None,
+}
+
+pub struct Page {
+    source: SourceAudit = SourceAudit {},
+    detached_form: bool = false, foster_floor: u64 = 0,
+    fragment: htmltokens.Space = .Html,
+    formatting: Vec<Formatting> = [],
+    adoption: Adoption = Adoption {},
+    tables: TableBuffer = TableBuffer {},
+    strip_lf: bool = false, merge_foster: bool = false, last_text: bool = false,
+    diagnostics: Vec<Diagnostic> = [],
+    narrow: bool = false, priv markdown_only: bool = false,
+    markup: Markup = Markup {},
+    typed_positions: bool = false, root: Siblings = Siblings {},
+    nodes: Vec<Node> = [],
+    reusable_attrs: Vec<Vec<Attribute>> = [],
+    hints: Map<str,u64> = Map.new(),
+    md_origin: Option<std.url.Url> = .None, priv md_root: str = "",
+    md_run: MarkdownRun = MarkdownRun {},
+    md_content_state: MarkdownState = MarkdownState {},
+    md_tables: Vec<TableState> = [], md_last_anchor: bool = false,
+    md: str = "", literal: str = "", code_depth: u64 = 0, lists: Vec<ListState> = [],
+    rules: Vec<Rule> = [],
+    base: std.url.Url, original: str, site: str, settled: bool = false,
+    origin: str = "", base_kind: str = "", urls: Map<str,u64> = Map.new(), targets: Vec<Target> = [],
+    text: Visible = Visible {}, at_block: bool = false, trailing: bool = false, run: TextRun = TextRun {},
+    flow: u64 = 0, pictures: u64 = 0, spots: Vec<Spot> = [],
+    links: Vec<Link> = [], link_index: Map<str,u64> = Map.new(),
+    images: Vec<Image> = [], image_index: Map<str,u64> = Map.new(),
+    meta: Map<str, str> = Map.new(), properties: Map<str, str> = Map.new(),
+    resources: Resources = Resources {}, styles: Styles = Styles {},
+    inline_code: Inline = Inline {}, ids: Set<str> = Set.new(),
+    headings: Vec<Heading> = [], counts: Vec<u64> = [0,0,0,0,0,0],
+    classes: Map<str,u64> = Map.new(), head: Vec<HeadTag> = [],
+    forms: Vec<Form> = [], active_form: bool = false,
+    labels: Map<str, str> = Map.new(),
+    selected: Vec<SelectionGroup> = [],
+    found: bool = false,
+    hydration: Hydration = Hydration {}, payloads: Map<str,u64> = Map.new(),
+    angular: bool = false, structured: Structured = Structured {}, blocks: u64 = 0,
+    inspect: Vec<Selected> = [], element: u64 = 0,
+}

@@ -1,0 +1,76 @@
+namespace transport;
+
+priv fn unit(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at+1].to_u32() << 8) }
+
+// Transcode little-endian UTF-16 stored in the last 2*units bytes at from.
+// The output starts at zero in the same buffer. With from >= units, each
+// output of at most three bytes per unit stays behind the unread input.
+// Lone surrogates become U+FFFD, as with TextEncoder.
+priv fn narrow(mut b: [u8], from: u64, units: u64) -> u64 {
+    let stop = from+units*2
+    if from < units || stop > b.len() { return 0 }
+    let r = from
+    let w: u64 = 0
+    let low = std.simd.u8x16.from_array([0,2,4,6,8,10,12,14,255,255,255,255,255,255,255,255])
+    let high = std.simd.u8x16.from_array([255,255,255,255,255,255,255,255,0,2,4,6,8,10,12,14])
+    let zero = std.simd.u8x16.splat(0)
+    // High byte zero and bit 7 of the low byte clear means ASCII.
+    let wide_bits = std.simd.u8x16.from_array([128,255,128,255,128,255,128,255,128,255,128,255,128,255,128,255])
+    let dense = false
+    while r < stop {
+        // Store a full vector but advance only past its ASCII prefix. The
+        // gap check keeps the extra lanes away from input not yet read.
+        while !dense && r+32 <= stop && w+16 <= r {
+            let a = std.simd.u8x16.load(b,r)
+            let c = std.simd.u8x16.load(b,r+16)
+            let hits = (((a | c) & wide_bits) > zero).bitmask()
+            std.simd.u8x16.store(std.simd.u8x16.swizzle(a,low) | std.simd.u8x16.swizzle(c,high),mut b,w)
+            if hits != 0 {
+                let first = ((a & wide_bits) > zero).bitmask()
+                let n = if first != 0 { first.trailing_zeros().to_u64()/2 }
+                    else { 8+((c & wide_bits) > zero).bitmask().trailing_zeros().to_u64()/2 }
+                r += n*2
+                w += n
+                break
+            }
+            r += 32
+            w += 16
+        }
+        if r >= stop { break }
+        // One scalar, then try the vector path again.
+        let c = unit(b,r)
+        r += 2
+        if c < 128 { b[w] = c.to_u8(); w += 1; dense = false; continue }
+        dense = r+1 < stop && (b[r] >= 128 || b[r+1] != 0)
+        if c < 2048 {
+            b[w] = (192 | (c >> 6)).to_u8()
+            b[w+1] = (128 | (c & 63)).to_u8()
+            w += 2
+            continue
+        }
+        if c >= 55296 && c < 57344 {
+            let next = if c < 56320 && r < stop { unit(b,r) } else { 0 }
+            if next >= 56320 && next < 57344 {
+                r += 2
+                let s = 65536+((c-55296) << 10)+(next-56320)
+                b[w] = (240 | (s >> 18)).to_u8()
+                b[w+1] = (128 | ((s >> 12) & 63)).to_u8()
+                b[w+2] = (128 | ((s >> 6) & 63)).to_u8()
+                b[w+3] = (128 | (s & 63)).to_u8()
+                w += 4
+                continue
+            }
+            c = 65533
+        }
+        b[w] = (224 | (c >> 12)).to_u8()
+        b[w+1] = (128 | ((c >> 6) & 63)).to_u8()
+        b[w+2] = (128 | (c & 63)).to_u8()
+        w += 3
+    }
+    w
+}
+
+@export("utf8")
+pub fn utf8(mut b: [u8], from: u32, units: u32) -> u32 {
+    narrow(mut b,from.to_u64(),units.to_u64()).to_u32()
+}

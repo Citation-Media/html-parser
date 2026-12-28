@@ -1,0 +1,75 @@
+namespace htmlparser;
+
+test "annotate mail quotes and signatures without losing text or nested matches" {
+    let html = "<div><p>Reply</p> <div class='gmail_quote'><blockquote type='cite'>Older</blockquote></div> <div class='gmail_signature'>Regards</div></div>"
+    let ast = parse_ast(html,"https://example.org/") ?? fail std.NotFound {}
+    ast.url = ""
+    let original = std.json.encode(ast)
+    let selectors: Map<str,str> = Map.new()
+    selectors.insert("quote",".gmail_quote, blockquote[type='CITE' i]")
+    selectors.insert("signature","div > div.gmail_signature:nth-child(3):nth-of-type(2)")
+    selectors.insert("nested",".gmail_quote blockquote:first-child")
+    let matches = annotate_ast(ast,selectors)?
+    assert(matches.len() == 4)
+    assert(matches[0].rule == "quote" && matches[0].start_node == 4 && matches[0].end_node == 7)
+    assert(matches[0].parent == .Some(0) && matches[0].previous_sibling == .Some(1))
+    assert(matches[1].start_node == 5 && matches[1].parent == .Some(4) && matches[1].previous_sibling.is_none())
+    assert(matches[2].rule == "nested" && matches[2].start_node == 5)
+    assert(matches[3].rule == "signature" && matches[3].start_node == 8 && matches[3].end_node == 10)
+    assert(matches[3].parent == .Some(0) && matches[3].previous_sibling == .Some(4))
+    assert(std.json.encode(ast) == original)
+}
+
+test "annotate root siblings and keep null indices in JSON" {
+    let ast = parse_ast("<br> <p>Hi</p><p>Bye</p>","https://example.org/") ?? fail std.NotFound {}
+    let opts = std.json.decode<Options>(r#"{"url":"","select":{"one":"br","two":"p:nth-of-type(2)"}}"#)?
+    let json = annotate_tree(ast,opts)
+    assert(json == r#"[{"rule":"one","startNode":0,"endNode":1,"parent":null,"previousSibling":null},{"rule":"two","startNode":4,"endNode":6,"parent":null,"previousSibling":2}]"#)
+}
+
+test "annotate validates all nodes even after earlier matches or without rules" {
+    let ast = parse_ast("<br><div><b>X</b></div>tail","https://example.org/") ?? fail std.NotFound {}
+    let opts = std.json.decode<Options>(r#"{"url":"","select":{"match":"br"}}"#)?
+    let empty = Options { url:"" }
+    assert(annotate_tree(ast,empty) == "[]")
+    let invalid = std.json.decode<Options>(r#"{"url":"","select":{"bad":"a:hover"}}"#)?
+    assert(annotate_tree(ast,invalid) == "false")
+    ast.nodes[2].end = .Some(5)
+    assert(annotate_tree(ast,opts) == "null")
+    ast.nodes[2].end = .Some(4)
+    ast.nodes[0].end = .Some(2)
+    assert(annotate_tree(ast,opts) == "null")
+    ast.nodes[0].end = .Some(1)
+    ast.nodes[4].value = .None
+    assert(annotate_tree(ast,empty) == "null")
+    ast.nodes[4].value = .Some("tail")
+    ast.nodes[2].attributes = [Attribute { key:"ID",value:"x" },Attribute { key:"id",value:"y" }]
+    assert(annotate_tree(ast,opts) == "null")
+    ast.nodes[2].attributes = []
+    ast.version = 2
+    assert(annotate_tree(ast,opts) == "null")
+}
+
+test "annotate returns matches beyond extraction limits" {
+    let src = "<main>"
+    for _ in 0..250 { src.push("<br>") }
+    let ast = parse_ast(src,"https://example.org/") ?? fail std.NotFound {}
+    let opts = std.json.decode<Options>(r#"{"url":"","select":{"line":"main > br"},"selectLimit":1}"#)?
+    let items = std.json.decode<Vec<Annotation>>(annotate_tree(ast,opts))?
+    assert(items.len() == 250)
+    assert(items[249].start_node == 250 && items[249].previous_sibling == .Some(249))
+}
+
+test "root sibling positions agree in selection, AST replay, annotation and rewriting" {
+    let source = "<br> text <p>A</p><!-- gap --><p>B</p>"
+    let opts = std.json.decode<Options>(r#"{"url":"https://example.org/","select":{"second":"p:nth-of-type(2)","third":"p:nth-child(3)","first":"p:first-child"}}"#)?
+    let expected = r#"{"selected":{"second":[{"tag":"p","attributes":{},"text":"B"}],"third":[{"tag":"p","attributes":{},"text":"B"}],"first":[]}}"#
+    assert(execute(source,opts) == expected)
+    let tree = parse_ast(source,opts.url) ?? fail std.NotFound {}
+    assert(extract_ast(tree,opts) == expected)
+    let marks = annotate_ast(tree,opts.select ?? fail std.NotFound {})?
+    assert(marks.len() == 2 && marks[0].start_node == marks[1].start_node)
+    transform_check(source,"<br> text <p>A</p><!-- gap -->",[
+        TransformRule { selector:"p:nth-of-type(2)",remove:true },
+    ])?
+}

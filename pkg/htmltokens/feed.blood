@@ -1,0 +1,96 @@
+namespace htmltokens;
+
+// A push supplies a valid UTF-8 fragment. Drain next() to None before
+// pushing again. All token ranges are local to src, base is absolute.
+// Text may be split. An unfinished tag is retried only after another '>'.
+pub struct Feed {
+    src: str = "", base: u64 = 0, begin: u64 = 0,
+    final: bool = false, failed: bool = false,
+    cursor: Cursor = Cursor {}, waiting: bool = false, blocked: bool = false,
+}
+
+pub fn Feed.push(mut f: Feed, chunk: str, final: bool) {
+    if f.final || f.failed { f.failed = true; return }
+    let used = f.cursor.at
+    if used > 0 {
+        f.base += used
+        f.src = if used == f.src.len() { "" } else { f.src[used..f.src.len()].clone() }
+        f.cursor.at = 0
+    }
+    f.final = final
+    f.begin = 0
+    f.blocked = !final && f.waiting && !chunk.contains(">")
+    if f.src.len()+chunk.len() > 4294967295 { f.failed = true; return }
+    f.src.push(chunk)
+    if f.blocked && f.src.len() > 4194304 { f.failed = true }
+}
+
+priv fn open_decl(s: str, start: u64) -> bool {
+    if !s.ends_with(">") { return true }
+    if !matches(s,start,"<!--") { return false }
+    !s.ends_with("-->") && (s.len()-start < 8 || !s.ends_with("--!>"))
+}
+
+// Preserve partial tag and script escape delimiters at the end of
+// the current fragment. No lookbehind into already released bytes.
+priv fn safe_end(src: str, start: u64, cursor: Cursor) -> u64 {
+    let n = src.len()
+    let look = if cursor.state == .Script { std.num.max(8,cursor.raw.len()+2) } else { cursor.raw.len()+2 }
+    let pos = n
+    while pos > start && n-pos < look {
+        pos -= 1
+        if src.byte(pos) == 60 {
+            if pos+1 == n || src.byte(pos+1) == 47 { return pos }
+            if cursor.state == .Script {
+                if n-pos < 4 && "<!--".starts_with(src[pos..n]) { return pos }
+                if n-pos <= 7 && std.text.eq_ignore_ascii_case(src[pos..n],"<script"[0..n-pos]) { return pos }
+            }
+            break
+        }
+    }
+    if cursor.state == .Script && n > start && src.byte(n-1) == 45 {
+        if n-start > 1 && src.byte(n-2) == 45 { return n-2 }
+        return n-1
+    }
+    n
+}
+
+pub fn Feed.next(mut f: Feed) -> Option<Token> {
+    let unused: Vec<u32> = []
+    f.next_records(mut unused,0)
+}
+
+pub fn Feed.next_records(mut f: Feed, mut out: Vec<u32>, limit: u64) -> Option<Token> {
+    if f.failed || f.blocked || f.cursor.at == f.src.len() { return .None }
+    let header = out.len()
+    f.begin = f.cursor.at
+    let t = read(mut f.cursor,f.src,mut out,limit)
+    if t.kind == OVERFLOW { f.failed = true; return .None }
+    f.waiting = false
+    if t.kind == INCOMPLETE { out.truncate(header) }
+    if !f.final && t.after == f.src.len() {
+        if t.kind == DECL && f.cursor.state == .Cdata { return .Some(t) }
+        if t.kind == DECL && in_foreign(current_space(f.cursor)) && "<![CDATA[".starts_with(f.src[f.begin..f.src.len()]) {
+            f.cursor.at = f.begin
+            f.blocked = true
+            return .None
+        }
+        if t.kind == INCOMPLETE || (t.kind == DECL && open_decl(f.src,f.begin)) {
+            f.cursor.at = f.begin
+            f.waiting = true
+            f.blocked = true
+            if f.src.len()-f.begin > 4194304 { f.failed = true }
+            return .None
+        }
+        if t.kind == TEXT || t.kind == CDATA {
+            let end = if t.kind == CDATA {
+                let tail = f.src[f.begin..f.src.len()]
+                if tail.ends_with("]]") { t.end-2 } else if tail.ends_with("]") { t.end-1 } else { t.end }
+            } else { safe_end(f.src,f.begin,f.cursor) }
+            f.cursor.at = end
+            if end == f.begin { f.blocked = true; return .None }
+            return .Some(Token { kind:t.kind,start:f.begin,end,after:end })
+        }
+    }
+    .Some(t)
+}

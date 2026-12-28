@@ -1,0 +1,142 @@
+namespace htmlparser;
+
+// A block inside a formatting element can be valid (e.g. a wrapping
+// anchor). Only a later crossed end tag tells us whether to promote it.
+// Hold these events before any selector, Markdown or AST output is made.
+pub struct Adoption {
+    events: Vec<PendingBlockEvent> = [], open: Vec<u64> = [],
+}
+
+pub struct PendingBlockEvent {
+    kind: u32 = DECL, data: str = "", attrs: Attrs = Attrs {}, offset: u64 = 0,
+    moves: Vec<str> = [], foster: bool = false,
+}
+
+priv fn adoption_block(tag: str) -> bool {
+    tag.len() <= 10 && one_of(tag," address article aside blockquote button center dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup li listing main menu nav ol p pre search section summary ul ")
+}
+
+priv fn formatting_parent(stack: Vec<Frame>, tag: str, floor: u64) -> bool {
+    let i = stack.len()
+    while i > floor {
+        i -= 1
+        let f = stack[i]
+        if f.space_kind != .Html || formatting_marker(f.tag) || adoption_block(f.tag) || f.tag == "table" { break }
+        if formatting_tag(f.tag) && (tag.is_empty() || f.tag == tag) { return true }
+    }
+    false
+}
+
+priv fn deliver_tag(mut p: Page, opts: Options, mut stack: Vec<Frame>, kind: u32, move name: str, move a: Attrs, offset: u64) {
+    if opts.repair_html {
+        if !p.adoption.events.is_empty() {
+            if kind == CLOSE || name == "a" || name == "nobr" {
+                mark_crossing(mut p,opts,stack,name,offset)
+            } else if classify(name).closes_p {
+                let i = p.adoption.open.len()
+                while i > 0 {
+                    i -= 1
+                    let tag = p.adoption.events[p.adoption.open[i]].data
+                    if tag == "p" { p.adoption.open.truncate(i); break }
+                    if adoption_block(tag) { break }
+                }
+            }
+            if p.adoption.open.is_empty() {
+                flush_adoption(mut p,opts,mut stack)
+                if kind != CLOSE && !stack.is_empty() && stack[stack.len()-1].scope.open & IN_P != 0 && classify(name).closes_p {
+                    close_to(mut p,opts,mut stack,"p"," li ul ol dl button table th td ")
+                }
+            }
+        }
+        if !p.adoption.events.is_empty() || (kind != CLOSE && adoption_block(name) && formatting_parent(stack,"",p.foster_floor) &&
+            !(stack[stack.len()-1].scope.open & IN_P != 0 && classify(name).closes_p)) {
+            if kind != CLOSE && !void_tag(name) { p.adoption.open.push(p.adoption.events.len()) }
+            p.adoption.events.push(PendingBlockEvent {kind,data:name,attrs:a,offset})
+            return
+        }
+    }
+    apply_tag(mut p,opts,mut stack,kind,name,a,offset)
+}
+
+// Find the active formatting element, respecting scope boundaries. Mark
+// the open blocks that will need a clone of it, in source order. The
+// adoption agency algorithm allows eight outer iterations per end tag.
+priv fn mark_crossing(mut p: Page, opts: Options, stack: Vec<Frame>, name: str, offset: u64) {
+    let i = p.adoption.open.len()
+    let found = false
+    let scoped = true
+    while i > 0 {
+        i -= 1
+        let tag = p.adoption.events[p.adoption.open[i]].data
+        if tag == name { found = true; break }
+        if formatting_marker(tag) || tag == "table" || tag == "svg" || tag == "math" { scoped = false }
+    }
+    if scoped && formatting_tag(name) && (found || formatting_parent(stack,name,p.foster_floor)) {
+        let start = if found { i+1 } else { 0 }
+        let count: u64 = 0
+        for j in start..p.adoption.open.len() {
+            let at = p.adoption.open[j]
+            if adoption_block(p.adoption.events[at].data) {
+                if p.adoption.events[at].moves.contains(name) { break }
+                p.adoption.events[at].moves.push(name.clone())
+                count += 1
+                if count == 8 { break }
+            }
+        }
+        if count > 0 {
+            if reports(opts) { report_source(mut p,"misnested-formatting",offset,name.len()) }
+            if found { let _ = p.adoption.open.remove(i) ?? return }
+            return
+        }
+    }
+    if found { p.adoption.open.truncate(i) }
+}
+
+priv fn reopen(mut p: Page, opts: Options, mut stack: Vec<Frame>, mut items: Vec<Formatting>) {
+    while !items.is_empty() {
+        let item = items.pop() ?? return
+        let info = classify(item.tag)
+        open_frame(mut p,opts,mut stack,item.tag,item.attrs,info,false,0)
+    }
+}
+
+priv fn promote(mut p: Page, opts: Options, mut stack: Vec<Frame>, name: str, mut inside: Vec<Formatting>) {
+    if !formatting_parent(stack,name,p.foster_floor) { return }
+    let outside: Vec<Formatting> = []
+    let depth: u64 = 0
+    while stack.len() > p.foster_floor {
+        let frame = stack.pop() ?? return
+        let target = frame.tag == name
+        if target {
+            inside.push(Formatting {tag:name.clone(),attrs:frame.attrs.clone()})
+        } else if depth < 3 && formatting_tag(frame.tag) {
+            outside.push(Formatting {tag:frame.tag.clone(),attrs:frame.attrs.clone()})
+        }
+        leave(mut p,opts,mut frame)
+        if target { break }
+        depth += 1
+    }
+    reopen(mut p,opts,mut stack,mut outside)
+}
+
+priv fn flush_adoption(mut p: Page, opts: Options, mut stack: Vec<Frame>) {
+    let saved = std.mem.replace(mut p.adoption,Adoption {})
+    for i in 0..saved.events.len() {
+        let e = std.mem.replace(mut saved.events[i],PendingBlockEvent {})
+        if e.kind == TEXT || e.kind == htmltokens.CDATA {
+            p.merge_foster = e.foster
+            source_text(mut p,opts,mut stack,e.data,e.kind,e.offset)
+            p.merge_foster = false
+        } else if e.kind == DECL { declaration(mut p,opts,stack) }
+        else {
+            let inside: Vec<Formatting> = []
+            for name in e.moves { promote(mut p,opts,mut stack,name,mut inside) }
+            apply_tag(mut p,opts,mut stack,e.kind,e.data,e.attrs,e.offset)
+            reopen(mut p,opts,mut stack,mut inside)
+        }
+    }
+}
+
+priv fn append_pending(mut buffer: Adoption, move raw: str, kind: u32, offset: u64, foster: bool) {
+    buffer.events.push(PendingBlockEvent {kind,data:raw,offset,foster})
+}

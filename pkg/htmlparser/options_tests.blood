@@ -1,0 +1,31 @@
+namespace htmlparser;
+
+test "Wasm configuration accepts the same keys, nested values, types and escapes as native Options" {
+    let source = "{\"url\":\"https://a.org/\",\"links\": true, \"headings\":true,\"text\":true,\"head\":true,\"rules\":{\"extra\":{\"level\":2}},\"repairHtml\":true,\"sourceLocations\":true,\"select\":{\"a\":\"a\"},\"kinds\":[\"internal\"],\"classPrefixes\":[\"\\u0023\"],\"maxLength\":0,\"transforms\":[{\"selector\":\"h1\",\"replaceText\":\"updated\"}],\"extra\":[null,true,1],\"extra\":4}"
+    let expected = std.json.decode<Options>(source)?
+    let encoded = std.json.encode(expected)
+    for raw in [source, encoded," \n { \"url\"  :  \"x\", \"\\u0061st\":true, \"unknown\": 3 } \r ", "{\"url\":\"x\",\"select\":null,\"classPrefixes\":null,\"kinds\":null}"] {
+        let direct = std.json.decode<Options>(raw)?
+        let actual = decode_options(raw) ?? { assert(false); return }
+        assert(std.json.encode(direct) == std.json.encode(actual))
+    }
+    let all = Options {url:"x",ast:true,implicit_tbody:true,repair_html:true,fragment_html:true,
+        diagnostics:true,detailed_diagnostics:true,source_locations:true,content_only:true,
+        keep_hidden:true,exclude_layout:true,selector_stats:true,template_only:true,markup:true,
+        markdown:true,main_only:true,bytes:true,links:true,downloads:false,images:true,resources:true,
+        headings:true,meta:true,styles:true,ids:true,text:true,positions:true,hidden:true,
+        inline_code:true,hydration:true,structured_data:true,head:true,forms:true,inspect:true,
+        markdown_max_length:1,max_length:2,select_limit:3,decisions:[true,false]}
+    let fields = std.json.encode(all)
+    let actual = decode_options(fields) ?? { assert(false); return }
+    assert(std.json.encode(actual) == fields)
+}
+
+test "Wasm configuration rejects missing or duplicate known keys, malformed values and trailing input" {
+    for s in ["", "{}", "{\"url\":null}", "{\"url\":\"x\",}", "{\"url\":\"x\",\"url\":\"x\"}",
+        "{\"url\":\"x\",\"links\":false,\"links\":true}", "{\"url\":\"x\"}x",
+        "{\"url\":\"x\",\"unknown\":{bad}}", "{\"url\":\"x\",\"ast\":1}", "{\"url\":\"x\",\"maxLength\":-1}",
+        "{\"url\":\"x\",\"rules\":false}", "{\"url\":\"x\",\"images\":true \"meta\":true}"] {
+        assert(decode_options(s).is_none())
+    }
+}
