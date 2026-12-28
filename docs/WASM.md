@@ -82,7 +82,7 @@ All parameters and status values are 32-bit integers. Pointers are offsets into 
 
 ### Configuration
 
-Pass a flat JSON object. The `url` key is required. Use an absolute URL for parsing. Input defaults to UTF-8. For byte decoding set `bytes: true` and optionally pass `encoding` or `contentType`. Fields correspond to the camelCase names of [Blood Options](https://github.com/Citation-Media/html-parser/blob/v0.10.0/pkg/htmlparser/model.blood). The npm adapter expands its nested options into this format.
+Pass a flat JSON object. The `url` key is required. Use an absolute URL for parsing. Input defaults to UTF-8. For byte decoding set `bytes: true` and optionally pass `encoding` or `contentType`. Fields correspond to the camelCase names of [Blood Options](https://github.com/Citation-Media/html-parser/blob/v0.10.1/pkg/htmlparser/model.blood). The npm adapter expands its nested options into this format.
 
 | Goal | Configuration example |
 | --- | --- |
@@ -96,7 +96,7 @@ The last two operations take UTF-8 [AST JSON](AST.md) as input. An empty URL pre
 
 ## Streaming ABI
 
-Use `pump` for incremental input and output. The reference loop is in [bridge.js](https://github.com/Citation-Media/html-parser/blob/v0.10.0/src/bridge.js). Keep the same arguments on every resume. Each document needs an exclusive instance until completion. Allocate one block aligned to 16 bytes with four 32-bit state words, 65,536 bytes of suspension stack, a 65,536-byte I/O window, then the configuration. Initialize the words to `[stackStart, windowStart, 0, 0]`. No overlap is permitted.
+Use `pump` for incremental input and output. The reference loop is in [bridge.js](https://github.com/Citation-Media/html-parser/blob/v0.10.1/src/bridge.js). Keep the same arguments on every resume. Each document needs an exclusive instance until completion. Allocate one block aligned to 16 bytes with four 32-bit state words, 65,536 bytes of suspension stack, a 65,536-byte I/O window, then the configuration. Initialize the words to `[stackStart, windowStart, 0, 0]`. No overlap is permitted.
 
 1. Call `pump(configPtr, configBytes, statePtr, 4, windowStart, 65536)`. When `asyncify_get_state()` is zero the call is complete. Release the block. The return value is `1` on success. Negative codes mean invalid configuration or input (`-1`), a stream limit (`-2`), an unsupported selector (`-4`), or an invalid transform (`-5`).
 2. On suspension call `asyncify_stop_unwind()` and reacquire the state and window views. When word 3 is positive, consume that many bytes from the window and set word 2 to zero. Otherwise fill the window with the next input bytes and set word 2 to the number written. Zero input bytes indicate EOF.

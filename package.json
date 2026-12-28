@@ -1,6 +1,6 @@
 {
   "name": "@citation-media/html-parser",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "A streaming HTML parser in Blood and WebAssembly for structured data, Markdown, HTML rewrites and editable syntax trees.",
   "keywords": [
     "ast",

@@ -19,6 +19,7 @@ pub struct Walker {
     nearest: Map<str,u64> = Map.new(),
     text: str = "", cdata: bool = false, text_start: u64 = 0, offset: u64 = 0,
     pending: Option<Event> = .None, target: u64 = 0, empty: bool = false,
+    pending_space: htmltokens.Space = .Html,
     void_end: Option<u64> = .None,
 }
 
@@ -53,6 +54,7 @@ pub struct Scope {
     p: u32 = 0, li: u32 = 0, term: u32 = 0, a: u32 = 0,
     option: u32 = 0, group: u32 = 0, cell: u32 = 0, row: u32 = 0,
     section: u32 = 0, template: u32 = 0, foreign: bool = false,
+    space: htmltokens.Space = .Html,
 }
 
 pub struct Frame { tag: str, scope: Scope, previous: u64 }
@@ -61,12 +63,15 @@ priv fn context(stack: Vec<Frame>, n: u64) -> Scope {
     if n == 0 { Scope {} } else { stack[n-1].scope }
 }
 
-priv fn push_frame(mut w: Walker, tag: str) {
+priv fn push_frame(mut w: Walker, tag: str, space: htmltokens.Space = .Html) {
     let n = w.stack.len()+1
     let depth = n.to_u32()
     let s = context(w.stack,n-1)
-    if tag == "template" { s = Scope { template:depth } }
-    else if tag == "svg" || tag == "math" { s.foreign = true }
+    // HTML inside an integration point has its own paragraph, list and
+    // table scope. Popping the foreign frame restores the outer scope.
+    s.space = space
+    if space != .Html { s = Scope { template:s.template, foreign:true, space } }
+    else if tag == "template" { s = Scope { template:depth } }
     else if tag == "table" { s = Scope { template:s.template, foreign:s.foreign } }
     else if tag == "p" { s.p = depth }
     else if tag == "li" { s.li = depth; s.p = 0 }
@@ -93,8 +98,8 @@ priv fn pop_frame(mut w: Walker) -> str {
     f.tag
 }
 
-priv fn implied(stack: Vec<Frame>, tag: str) -> u64 {
-    let n = stack.len()
+priv fn implied(stack: Vec<Frame>, tag: str, depth: u64) -> u64 {
+    let n = depth
     if n == 0 { return 0 }
     if stack[n-1].tag == "head" && !among(tag," title script style noscript base link meta template ") {
         n -= 1
@@ -114,6 +119,27 @@ priv fn implied(stack: Vec<Frame>, tag: str) -> u64 {
     if s.section > 0 && among(tag," thead tbody tfoot ") { return s.section.to_u64()-1 }
     if n > 0 && heading(tag) && heading(stack[n-1].tag) { return n-1 }
     n
+}
+
+// Find the parent before applying HTML's own implied closes. Inspect the
+// original attribute slice so the range profile can skip materializing it.
+priv fn foreign_target(stack: Vec<Frame>, tag: str, closing: bool, attrs: str) -> u64 {
+    let n = stack.len()
+    if closing {
+        if tag != "br" && tag != "p" { return n }
+    } else {
+        let styled = tag == "font" && (htmltokens.attribute(attrs,"color").is_some() ||
+            htmltokens.attribute(attrs,"face").is_some() || htmltokens.attribute(attrs,"size").is_some())
+        if !htmltokens.exits_foreign(tag,styled) { return n }
+    }
+    while n > 0 && htmltokens.in_foreign(stack[n-1].scope.space) { n -= 1 }
+    n
+}
+
+priv fn html_annotation(attrs: str) -> bool {
+    let encoding = htmltokens.attribute(attrs,"encoding") ?? return false
+    if encoding.contains("&") { return htmltokens.html_encoding(html.decode_entities_in(encoding.to_owned(),.Attribute)) }
+    htmltokens.html_encoding(encoding)
 }
 
 priv fn attributes(src: str, first: u64, end: u64) -> Vec<Attribute> {
@@ -146,19 +172,29 @@ priv fn stage(mut w: Walker, t: htmltokens.Token) {
         e.tag = std.text.ascii_lower_str(w.feed.src[t.start..t.end].clone())
         e.name_start = w.feed.base+t.start
         e.name_end = w.feed.base+t.end
+        if htmltokens.in_foreign(w.feed.cursor.initial) {
+            w.target = foreign_target(w.stack,e.tag,t.kind == htmltokens.CLOSE,w.feed.src[t.end..t.after-1])
+        }
         if t.kind == htmltokens.CLOSE {
             e.kind = "close"
             let index = w.nearest.get_cloned(e.tag) ?? 0
-            e.unmatched = index == 0 || index < context(w.stack,w.target).template.to_u64()
+            let s = context(w.stack,w.target)
+            // A stray </p> inside an integration point cannot close a
+            // paragraph outside the enclosing SVG or MathML element.
+            e.unmatched = index == 0 || index < s.template.to_u64() ||
+                (s.foreign && e.tag == "p" && s.p == 0)
             if !e.unmatched { w.target = index }
         } else {
             e.kind = "open"
             if !w.ranges_only { e.attributes = attributes(w.feed.src,t.end,t.after-1) }
-            w.target = implied(w.stack,e.tag)
-            // HTML ignores a slash on a non-void start tag. In foreign
-            // content a self-closing slash still closes the element.
-            let foreign = context(w.stack,w.target).foreign || e.tag == "svg" || e.tag == "math"
-            w.empty = void_element(e.tag) || (foreign && t.kind == htmltokens.EMPTY)
+            let parent = context(w.stack,w.target).space
+            let encoded = e.tag == "annotation-xml" && html_annotation(w.feed.src[t.end..t.after-1])
+            w.pending_space = htmltokens.child_space(parent,e.tag,encoded)
+            if w.pending_space == .Html || parent == .Html {
+                w.target = implied(w.stack,e.tag,w.target)
+            }
+            // HTML children of integration points ignore a non-void slash.
+            w.empty = if w.pending_space == .Html { void_element(e.tag) } else { t.kind == htmltokens.EMPTY }
             if w.empty { w.feed.cursor.raw = ""; w.feed.cursor.state = .Data }
         }
     }
@@ -192,7 +228,7 @@ priv fn dispatch(mut w: Walker) -> Option<Event> {
             w.pending = .Some(e)
             return .Some(Event { kind:"open", tag:"tbody", implicit:true, start_byte:at, end_byte:at, depth:n })
         }
-        push_frame(mut w,e.tag)
+        push_frame(mut w,e.tag,w.pending_space)
         if w.empty { w.void_end = .Some(e.end_byte) }
     }
     if e.kind == "close" && !e.unmatched {
@@ -208,7 +244,9 @@ priv const TEXT_BLOCK: u64 = 65536
 
 priv fn decoded(stack: Vec<Frame>, move body: str) -> str {
     let depth = stack.len()
-    if !body.contains("&") || (depth > 0 && among(stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ")) { return body }
+    if !body.contains("&") { return body }
+    if depth > 0 && stack[depth-1].scope.space == .Html &&
+        among(stack[depth-1].tag," script style iframe noembed noframes noscript plaintext xmp ") { return body }
     html.decode_entities(body)
 }
 
@@ -253,6 +291,10 @@ pub fn Walker.next(mut w: Walker) -> Option<Event> {
         return .Some(synthetic_close(mut w,at))
     }
     if w.pending.is_some() { return dispatch(mut w) }
+    // The walker knows about implied closes that the lexical cursor
+    // never sees. Start the next scan in the actual parent's space.
+    w.feed.cursor.boundaries.clear()
+    w.feed.cursor.initial = context(w.stack,w.stack.len()).space
     while true {
         if w.text.len()-w.offset > TEXT_BLOCK { return .Some(text_event(mut w)) }
         if w.feed.next() is .Some(t) {

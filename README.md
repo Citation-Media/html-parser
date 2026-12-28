@@ -5,7 +5,7 @@ Extract structured data, stream JSON, render Markdown or edit an HTML syntax tre
 | Environment | How to use it |
 | --- | --- |
 | Node.js 22+ or Cloudflare Workers | `npm install @citation-media/html-parser`. Includes ESM, TypeScript declarations and the compiled Wasm. Zero runtime or peer npm dependencies. |
-| Native Blood | `blood pkg add github:Citation-Media/html-parser@v0.10.0 --name htmlparser --path pkg/htmlparser`. See the [Git packages](docs/BLOOD.md). |
+| Native Blood | `blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmlparser --path pkg/htmlparser`. See the [Git packages](docs/BLOOD.md). |
 | Another Wasm host | Download `parser.wasm` from the [release](https://github.com/Citation-Media/html-parser/releases) or resolve `@citation-media/html-parser/parser.wasm`. The [binary interface](docs/WASM.md) requires no host imports, JavaScript or WASI. |
 
 The npm entry point uses a JavaScript adapter for module loading, typed options, byte transfers and Web Streams. Node loads the sibling binary on first use. Wrangler imports a compiled Wasm module directly. Browser bundlers need package import conditions, top-level await and a way to serve `parser.wasm` beside the output module. When a bundler leaves the asset URL intact, copy `node_modules/@citation-media/html-parser/dist/parser.wasm` to that location. All targets require WebAssembly SIMD.
@@ -81,6 +81,8 @@ Rules return named, half-open node ranges and leave the content intact. A consum
 
 Structural recovery is opt-in. For a site audit use `diagnostics: "detailed"` with `sourceLocations: true`. For reading malformed pages use `repairHtml: true`, or `repairHtml: "fragment"` for snippets in ordinary flow content. The [recovery modes](docs/API.md#html-recovery) cover a subset of browser tree construction. This library does not execute scripts, compute CSS layout, parse MIME or sanitize untrusted HTML.
 
+The native Blood walker [tracks SVG and MathML boundaries](docs/BLOOD.md#walking-svg-and-mathml) automatically. It reports implicit closes at the original byte offsets so a consumer can keep the following HTML visible.
+
 ## Upgrade from 0.9
 
 Remove the converter peer dependency if your application only needed it for this parser. Replace Markdown plug-ins with [declarative options](docs/API.md#markdown-options) or AST rules. The built-in head checker supports a defined subset of rules. `cleanHtml` now runs in Node and Workers. The byte decoder covers UTF-8, UTF-16LE/BE and Windows-1252 including Latin-1. Decode other charsets before parsing. See the [changelog](CHANGELOG.md).
@@ -104,4 +106,4 @@ Update the npm and Blood package versions together with `CHANGELOG.md`. A matchi
 
 ## License
 
-[MIT](LICENSE). Third-party notices are in [licenses](https://github.com/Citation-Media/html-parser/tree/v0.10.0/licenses).
+[MIT](LICENSE). Third-party notices are in [licenses](https://github.com/Citation-Media/html-parser/tree/v0.10.1/licenses).
