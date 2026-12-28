@@ -2,8 +2,8 @@
 # GitHub-hosted Linux x86-64 runners. Keep the compiler and std-store together.
 set -euo pipefail
 
-version=0.0.25
-sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+version=0.0.26
+sha256=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 grep -Fq "toolchain: \"$version\"" workspace.blood
 dir="$RUNNER_TEMP/blood-$version"
 mkdir -p "$dir"
