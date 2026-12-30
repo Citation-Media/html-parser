@@ -1,7 +1,7 @@
 namespace htmlparser;
 
 priv fn button(mut form: Form, value: str) {
-    let label = limit(clean(value),200)
+    let label = limit_text(clean(value),200)
     if !label.is_empty() { form.buttons.push(label) }
 }
 

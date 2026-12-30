@@ -43,6 +43,10 @@ try {
       "cdylib",
       "--target",
       "wasm32-unknown-unknown",
+      // Every stream owns an instance. The deepest accepted input uses less
+      // than 128 KiB, so do not reserve the default 1 MiB for each of them.
+      "--wasm-stack-size",
+      "262144",
       "-o",
       raw,
     ],

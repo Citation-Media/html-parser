@@ -4,23 +4,36 @@ import { deflateRawSync } from "node:zlib";
 
 import binaryen from "binaryen";
 
-// Blood supplies an internal trap recorder that also publishes a compiler
-// source ID and line. Keep the trap kind, the checks and the cleanup path.
+// Blood records each trap in a private function per kind. Their arguments
+// are a compiler source line and ID, passed from every checked operation.
+// Keep the trap kind, the checks and the retirement of the instance.
 // The intermediate --symbols build retains both debugging coordinates.
 const stripCompilerLocations = (module) => {
-  const recorder = module.getFunction(".L__blood_wasm_record_trap_id");
-  assert.ok(recorder, "Check the trap ABI after updating Blood");
-  const { params, results, body } = binaryen.getFunctionInfo(recorder);
   const { i32, none } = binaryen.Type;
-  assert.deepEqual(binaryen.expandType(params), [i32, i32, i32]);
-  assert.equal(results, none);
-  binaryen.Function.setBody(
-    recorder,
-    module.block(null, [
-      module.local.set(1, module.i32.const(0)),
-      module.local.set(2, module.i32.const(0)),
-      body,
-    ])
+  const recorders = [];
+  for (let at = 0; at < module.getNumFunctions(); at += 1) {
+    const recorder = module.getFunctionByIndex(at);
+    const { name, params, results, body } = binaryen.getFunctionInfo(recorder);
+    if (!/^__blood_trap_\w+_id$/u.test(name)) {
+      continue;
+    }
+    const coordinates = binaryen.expandType(params);
+    assert.ok(coordinates.every((type) => type === i32));
+    assert.equal(results, none);
+    recorders.push(name);
+    binaryen.Function.setBody(
+      recorder,
+      module.block(null, [
+        ...coordinates.map((_, index) =>
+          module.local.set(index, module.i32.const(0))
+        ),
+        body,
+      ])
+    );
+  }
+  assert.ok(
+    recorders.includes("__blood_trap_bounds_check_id"),
+    "Check the trap ABI after updating Blood"
   );
   module.runPasses(["simplify-locals", "dae", "vacuum"]);
 };

@@ -87,7 +87,7 @@ test "long selections cap live memory and match final Unicode cleanup across nes
             }
             s.push(tail,true)
             if !tail.is_empty() { all.push(if tail.ends_with(" ") { "fin " } else { "fin" }) }
-            let expected = limit(clean(all),2000)
+            let expected = limit_text(clean(all),2000)
             let matches = s.views[0].page.selected[0].items
             assert(matches.len() == 2 && matches[0].text == expected && matches[1].text == expected)
         }

@@ -4,8 +4,11 @@ pub struct MarkdownRun {
     brackets: bool = false, blocked: bool = false, tail: str = "",
 }
 
-@derive(Copy)
-pub struct MarkdownDrain { started: bool = false, written: u64 = 0 }
+// The text near a cap is kept until its last visible character is complete.
+pub struct MarkdownDrain {
+    started: bool = false, capped: bool = false,
+    size: u64 = 0, text: str = "", sent: u64 = 0,
+}
 
 // Only this result shape can start the JSON field immediately. A result
 // with earlier fields must preserve their order and any context fallback.
@@ -112,16 +115,24 @@ priv fn drain_markdown(mut v: Projection, mut state: MarkdownDrain, final: bool)
         else if !raw.is_empty() { tail = " " }
         if link { v.page.md_content_state.links[0] = tail } else { v.page.md = tail }
     }
-    if !v.options.content_only || ready.is_empty() { return ready }
+    if !v.options.content_only { return ready }
     let result = md_content_result(ready,v.options,false)
     let cap = v.options.markdown_max_length
     if cap == 0 { return result }
-    if state.written >= cap { return "" }
-    let remain = cap-state.written
-    let size = length(result)
-    if size > remain { state.written = cap; return limit(result,remain) }
-    state.written += size
-    result
+    if state.capped { return "" }
+    let cut = limit_end(result,cap-state.size)
+    state.size += length(result[0..cut])
+    let left = cap-state.size
+    if state.text.is_empty() && cut == result.len() && left >= CONTEXT_UNITS { return result }
+    state.text.push(result[0..cut])
+    state.capped = cut < result.len()
+    let end = if state.capped { whole_end(state.text,result[cut..result.len()],left) }
+        else if final { state.text.len() }
+        else { stable_end(state.text,state.sent,left) }
+    let out = state.text[state.sent..end].clone()
+    state.sent = end
+    drop_sent(mut state.text,mut state.sent,left)
+    out
 }
 
 pub fn Stream.take_markdown(mut s: Stream) -> str {

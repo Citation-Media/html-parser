@@ -201,7 +201,7 @@ priv fn leave(mut p: Page, opts: Options, mut f: Frame) {
     }
     if opts.forms { close_form(mut p,f) }
     if !f.selected.is_empty() {
-        let summary = if f.selected_done { std.mem.replace(mut f.selected_text,"") } else { limit(clean(f.selected_text),2000) }
+        let summary = if f.selected_done { std.mem.replace(mut f.selected_text,"") } else { limit_text(clean(f.selected_text),2000) }
         for selection in f.selected {
             let (group,index) = selection
             p.selected[group].items[index].text = summary.clone()

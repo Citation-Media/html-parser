@@ -1,8 +1,9 @@
 namespace htmlparser;
 
 test "an input chunk is not an HTML text boundary for Unicode whitespace" {
-    for source in ["a &nbsp;b","e&#769;\n&nbsp;a","<p>α\r\n  b","  x   y","a   <b> b</b>","a  <!-- --> b","<p>a   &nbsp;z","A</p> &nbsp;<b>b</b>","a\r\n\t  &#160; b", "a &nbsp;🦊"] {
-        for cap in [1u64,2u64,3u64,7u64,1000u64] {
+    for source in ["a &nbsp;b","e&#769;\n&nbsp;a","<p>α\r\n  b","  x   y","a   <b> b</b>","a  <!-- --> b","<p>a   &nbsp;z","A</p> &nbsp;<b>b</b>","a\r\n\t  &#160; b", "a &nbsp;🦊",
+        "Cafe\u{301} Mu\u{308}n","x e<b>\u{301}\u{302}</b>y","a \u{301}b","ab❤\u{fe0f}\u{1d167}c","<p>a</p>\u{301}b","\u{301}\u{302}\u{303}a"] {
+        for cap in [0u64,1u64,2u64,3u64,4u64,5u64,6u64,7u64,1000u64] {
             for repair in [false,true] {
                 let opts = Options {url:"https://site.test/",text:true,max_length:cap,repair_html:repair}
                 let expected = execute(source,opts)
@@ -20,6 +21,102 @@ test "an input chunk is not an HTML text boundary for Unicode whitespace" {
                 while s.next() is .Some(chunk) { out.push(chunk) }
                 assert(s.status == 0 && out == expected)
             }
+        }
+    }
+}
+
+test "a cap keeps letters with marks, flags and joined emoji whole" {
+    for (text,cap,expected) in [("Cafe\u{301}!",4u64,"Caf"),("Cafe\u{301}!",5u64,"Cafe\u{301}"),("Cafe\u{301}\u{323}",5u64,"Caf"),
+        ("Café!",4u64,"Café"),("a❤\u{fe0f}",2u64,"a"),("कि",1u64,""),("**\u{301}",2u64,"**"),("\u{301}\u{302}",1u64,""),
+        ("a👩‍👩‍👧b",7u64,"a"),("a👩‍👩‍👧b",9u64,"a👩‍👩‍👧"),("a👍🏽",3u64,"a"),("🇩🇪🇫🇷",6u64,"🇩🇪"),("🇩🇪🇫🇷",4u64,"🇩🇪"),
+        ("🏴\u{e0067}\u{e0062}\u{e007f}",6u64,""),("\u{1112}\u{1161}\u{11ab}",2u64,""),("👩👩",2u64,"👩")] {
+        assert(limit_text(text,cap) == expected)
+    }
+}
+
+priv fn check_capped_streams(source: str, cap: u64, step: u64) {
+    let opts = Options {url:"https://site.test/",text:true,max_length:cap}
+    let expected = execute(source,opts)
+    let s = stream(opts)
+    let m = stream(Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:true,markdown_max_length:cap})
+    let out = "{\"text\":{\"content\":\""
+    let markdown = ""
+    let i: u64 = 0
+    while i < source.len() {
+        let end = source.floor_char_boundary(std.num.min(source.len(),i+step+3))
+        s.push(source[i..end],false)
+        m.push(source[i..end],false)
+        out.push(s.take_text())
+        markdown.push(m.take_markdown())
+        assert(s.views[0].page.text.content.len() <= 4096 && m.md_drain.text.len() <= 4096)
+        i = end
+    }
+    s.push("",true)
+    m.push("",true)
+    out.push(s.take_text())
+    markdown.push(m.take_markdown())
+    assert(out == expected)
+    assert(markdown == limit_text(source,cap))
+}
+
+test "oversized clusters keep the plain cut in both modes and every chunk size" {
+    for mark in ["\u{301}","\u{1d167}","\u{200d}👩"] {
+        for n in [1u64,20u64,21u64,22u64,31u64,32u64,33u64,63u64,64u64,65u64,80u64] {
+            let source = "word and 👩"
+            for _ in 0..n { source.push(mark) }
+            source.push("z tail")
+            for cap in 8..90 { for step in [1u64,7u64] { check_capped_streams(source,cap,step) } }
+        }
+    }
+    let long = "a"
+    for _ in 0..70 { long.push("\u{301}") }
+    assert(length(limit_text(long,60)) == 0 && length(limit_text(long,65)) == 65)
+}
+
+test "flags beyond the retained context cut alike in buffered and streamed text" {
+    let flags = "x"
+    for _ in 0..400 { flags.push("🇩🇪") }
+    for cap in [1019u64,1020u64,1021u64,1022u64,1023u64,1024u64,1025u64,1026u64,1027u64,1028u64,1100u64,1101u64,1102u64,1103u64,1600u64,1601u64] {
+        for step in [1u64,29u64] { check_capped_streams(flags,cap,step) }
+    }
+    // One run of more than 200 flags still ends between two of them.
+    assert(length(limit_text(flags,900)) == 897)
+}
+
+test "random clusters agree across caps and chunk sizes" {
+    let parts = ["a","é","e\u{301}"," b","👩","\u{200d}","🏽","🇩","🇪","\u{fe0f}","❤","*","क","\u{94d}","ि","\u{1112}","\u{1161}","\u{11ab}","\u{600}","x","한","9","#\u{fe0f}\u{20e3}"]
+    let seed: u64 = 7
+    for round in 0..400 {
+        let source = "a"
+        for _ in 0..8+round%40 {
+            seed = (seed*1103515245+12345)%2147483648
+            source.push(parts[(seed/65536)%parts.len()])
+        }
+        source.push("z")
+        // Marks can start Markdown syntax, so compare the text alone.
+        for cap in 0..length(source)+2 {
+            let opts = Options {url:"https://site.test/",text:true,max_length:cap}
+            let expected = execute(source,opts)
+            for step in [1u64,9u64] {
+                let s = stream(opts.clone())
+                let out = "{\"text\":{\"content\":\""
+                let i: u64 = 0
+                while i < source.len() {
+                    let end = source.floor_char_boundary(std.num.min(source.len(),i+step+3))
+                    s.push(source[i..end],false)
+                    out.push(s.take_text())
+                    i = end
+                }
+                s.push("",true)
+                out.push(s.take_text())
+                assert(out == expected)
+            }
+            let kept = limit_text(source,cap)
+            assert(length(kept) <= cap && source.starts_with(kept))
+            // Every cut is a real cluster boundary or follows punctuation.
+            let at: u64 = 0
+            while at < kept.len() { at = std.text.next_grapheme(source,at) }
+            assert(at == kept.len() || !std.text.is_ascii_alnum(kept.byte(kept.len()-1)))
         }
     }
 }

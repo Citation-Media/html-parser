@@ -41,6 +41,22 @@ const writeText = (wasm, html, buffer) => {
   return encoder.encodeInto(html, buffer).written;
 };
 
+// A trap retires the instance, including its allocator. Releasing memory then
+// would raise a second trap and hide the original error.
+const releasing = (wasm, ptr, size, run) => {
+  let trapped = false;
+  try {
+    return run();
+  } catch (error) {
+    trapped = error instanceof WebAssembly.RuntimeError;
+    throw error;
+  } finally {
+    if (!trapped) {
+      wasm.blood_free(ptr, size);
+    }
+  }
+};
+
 export const transfer = (wasm, source, options, raw) => {
   let html = source;
   const config = encoder.encode(JSON.stringify(options));
@@ -65,7 +81,7 @@ export const transfer = (wasm, source, options, raw) => {
   if (!ptr) {
     throw new Error("Cannot allocate Blood parser input");
   }
-  try {
+  return releasing(wasm, ptr, size, () => {
     const buffer = new Uint8Array(wasm.memory.buffer, ptr + 4, size - 4);
     let written = input;
     if (bytes) {
@@ -103,7 +119,7 @@ export const transfer = (wasm, source, options, raw) => {
         release: () => wasm.blood_free(result, n),
       };
     }
-    try {
+    return releasing(wasm, result, n, () => {
       const json = decoder.decode(
         new Uint8Array(wasm.memory.buffer, result, n)
       );
@@ -111,10 +127,6 @@ export const transfer = (wasm, source, options, raw) => {
       return raw && json !== "null" && json !== "false"
         ? json
         : JSON.parse(json);
-    } finally {
-      wasm.blood_free(result, n);
-    }
-  } finally {
-    wasm.blood_free(ptr, size);
-  }
+    });
+  });
 };
