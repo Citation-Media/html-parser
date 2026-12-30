@@ -93,6 +93,77 @@ priv fn limit_end(s: str, cap: u64) -> u64 {
 
 priv fn limit(s: str, cap: u64) -> str { s[0..limit_end(s,cap)].clone() }
 
+// Cuts keep a visible character whole, such as a letter with its marks, a
+// flag or a joined emoji. A longer cluster is no real text and splits, so
+// that it cannot empty the result. Flags pair up from the start of a run.
+// Look back a fixed distance from the cap to give streams the same answer.
+priv const CLUSTER_UNITS: u64 = 64
+priv const CONTEXT_UNITS: u64 = 1024
+
+priv fn context_start(s: str, left: u64) -> u64 {
+    let keep = if left < CONTEXT_UNITS { CONTEXT_UNITS-left } else { 0 }
+    let i = s.len()
+    while i > 0 {
+        let at = s.floor_char_boundary(i-1)
+        let units: u64 = if i-at == 4 { 2 } else { 1 }
+        if units > keep { break }
+        keep -= units
+        i = at
+    }
+    i
+}
+
+// Start of the last cluster if a cut may remove it, or the end of s. ASCII
+// punctuation stays, since a stray mark must not break Markdown syntax.
+// left counts the units between the end of s and the cap.
+priv fn last_cluster(s: str, left: u64) -> u64 {
+    let n = s.len()
+    if n == 0 { return 0 }
+    let start = n-1
+    if s.byte(n-1) >= 128 || n == 1 || s.byte(n-2) >= 128 {
+        let from = context_start(s,left)
+        if from == n { return n }
+        start = from+std.text.prev_grapheme(s[from..n],n-from)
+    }
+    let c = s.byte(start)
+    if (c < 128 && !std.text.is_ascii_alnum(c)) || length(s[start..n]) > CLUSTER_UNITS { n } else { start }
+}
+
+// The end of s after a cut before next, without the start of a split cluster.
+priv fn whole_end(s: str, next: str, left: u64) -> u64 {
+    if next.is_empty() || next.byte(0) < 128 { return s.len() }
+    let start = last_cluster(s,left)
+    if start == s.len() { return start }
+    // A boundary depends on the text before it and a single scalar after it.
+    let cluster = s[start..s.len()].clone()
+    let end = cluster.len()
+    cluster.push(next[0..std.text.scalar_len(next.byte(0))])
+    if std.text.next_grapheme(cluster,0) > end { start } else { s.len() }
+}
+
+priv fn text_end(s: str, cap: u64) -> u64 {
+    let end = limit_end(s,cap)
+    if end == s.len() { return end }
+    whole_end(s[0..end],s[end..s.len()],cap-length(s[0..end]))
+}
+
+// Streamed text that no later input can remove. Only the last cluster this
+// close to the cap is still open.
+priv fn stable_end(s: str, sent: u64, left: u64) -> u64 {
+    if left > CLUSTER_UNITS { return s.len() }
+    std.num.max(sent,last_cluster(s,left))
+}
+
+// Drop sent text except for the context of a later cut.
+priv fn drop_sent(mut s: str, mut sent: u64, left: u64) {
+    let from = std.num.min(sent,context_start(s,left))
+    if from == 0 { return }
+    s = s[from..s.len()].clone()
+    sent -= from
+}
+
+priv fn limit_text(s: str, cap: u64) -> str { s[0..text_end(s,cap)].clone() }
+
 // A span with no control bytes or adjacent spaces needs no whitespace
 // normalization. Markdown can test for brackets and backslashes as well.
 // The carry bit joins the last space of a lane to the first of the next.
@@ -173,7 +244,7 @@ priv fn capture_selection(mut f: Frame, text: str) {
         let start = val.len()-std.text.trim_start_view(val).len()
         let stop = std.num.max(start,std.text.trim_end_view(val).len())
         if stop-start > 6004 && (start == 0 || val.starts_with(" ")) {
-            f.selected_text = limit(val[start..stop].clone(),2000)
+            f.selected_text = limit_text(val[start..stop].clone(),2000)
             f.selected_done = true
             return
         }
@@ -219,8 +290,15 @@ priv fn add_text(mut p: Page, raw: str, cap: u64) {
     if p.run.active { p.run.visible = true }
     p.at_block = false
     p.trailing = piece.is_empty() || piece.ends_with(" ")
-    if p.text.length < cap {
-        p.text.content.push(piece[0..limit_end(piece,cap-p.text.length)])
+    // At exactly the cap, the next piece can still continue the last cluster.
+    if p.text.length <= cap {
+        let end = limit_end(piece,cap-p.text.length)
+        p.text.content.push(piece[0..end])
+        if end < piece.len() {
+            let left = cap-p.text.length-length(piece[0..end])
+            let kept = whole_end(p.text.content,piece[end..piece.len()],left)
+            if kept < p.text.content.len() { p.text.content = p.text.content[0..kept].clone() }
+        }
     }
     p.text.length += length(piece)
 }

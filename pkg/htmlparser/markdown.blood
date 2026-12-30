@@ -112,7 +112,7 @@ priv fn md_content_result(raw: str, opts: Options, capped: bool = true) -> str {
     let hyphenated = raw.contains("­")
     let trailing = raw.contains(" \n\n")
     if !hyphenated && !trailing && !raw.contains("\n\n\n") {
-        if capped && opts.markdown_max_length > 0 { return limit(raw,opts.markdown_max_length) }
+        if capped && opts.markdown_max_length > 0 { return limit_text(raw,opts.markdown_max_length) }
         return raw.clone()
     }
     let s = if hyphenated { raw.replace("­","") } else { raw.clone() }
@@ -130,7 +130,7 @@ priv fn md_content_result(raw: str, opts: Options, capped: bool = true) -> str {
         s = result
     }
     if capped && opts.markdown_max_length > 0 && s.len() > opts.markdown_max_length {
-        return limit(s,opts.markdown_max_length)
+        return limit_text(s,opts.markdown_max_length)
     }
     s
 }

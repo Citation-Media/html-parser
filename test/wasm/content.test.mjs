@@ -304,3 +304,39 @@ test("hydration and text lengths count UTF-16 units at every SIMD alignment", as
   ).json();
   expect(result).toEqual(expected);
 });
+
+test.each([
+  [3, "Caf"],
+  [4, "Caf"],
+  [5, "Cafe\u0301"],
+  [13, "Cafe\u0301 "],
+  [14, "Cafe\u0301 👩‍👩‍👧"],
+  [17, "Cafe\u0301 👩‍👩‍👧"],
+  [18, "Cafe\u0301 👩‍👩‍👧🇩🇪"],
+])(
+  "a cap of %i keeps visible characters whole",
+  async (maxLength, expected) => {
+    const html = "<p>Cafe\u0301 <span>👩‍👩‍👧</span>🇩🇪🇫🇷</p>";
+    const text = { text: { maxLength }, url };
+    const markdown = { markdown: { contentOnly: true, maxLength }, url };
+    expect(parseHtmlSync(html, text).text).toEqual({
+      content: expected.trimEnd(),
+      length: 22,
+    });
+    expect(parseHtmlSync(html, markdown).markdown).toBe(expected);
+    const streamed = (options) => {
+      const source = new ReadableStream({
+        start(controller) {
+          for (const byte of new TextEncoder().encode(html)) {
+            controller.enqueue(new Uint8Array([byte]));
+          }
+          controller.close();
+        },
+      });
+      return new Response(parseHtmlJsonStream(source, options)).json();
+    };
+    expect(await Promise.all([text, markdown].map(streamed))).toEqual(
+      [text, markdown].map((options) => parseHtmlSync(html, options))
+    );
+  }
+);

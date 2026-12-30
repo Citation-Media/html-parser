@@ -14,6 +14,8 @@ pub struct Stream {
     views: Vec<Projection> = [], tape: Vec<u32> = [],
     pending: str = "", text_kind: u32 = TEXT, text_start: u64 = 0, finished: bool = false, status: i32 = 0,
     final: bool = false,
+    // Bytes of the retained text which take_text already returned.
+    text_sent: u64 = 0,
 }
 
 priv fn Stream.add(mut s: Stream, move opts: Options) {
@@ -181,7 +183,8 @@ pub fn Stream.next(mut s: Stream) -> Option<str> {
 }
 
 // A text-only result needs no sorting or tree lookahead. Return escaped
-// contents as soon as available, withholding only the final optional space.
+// contents as soon as available, withholding only the final optional space
+// and, close to the cap, the last visible character with the space before it.
 pub fn Stream.text_only(s: Stream) -> bool {
     let v = s.views[0]
     let o = v.options
@@ -190,11 +193,16 @@ pub fn Stream.text_only(s: Stream) -> bool {
 }
 
 pub fn Stream.take_text(mut s: Stream) -> str {
-    let out = std.mem.replace(mut s.views[0].page.text.content,"")
-    if out.ends_with(" ") {
-        s.views[0].page.text.content = " "
-        out = out[0..out.len()-1].clone()
-    }
+    let text = std.mem.replace(mut s.views[0].page.text.content,"")
+    let cap = s.views[0].options.max_length
+    let size = s.views[0].page.text.length
+    let open = !s.final && size <= cap
+    let end = if open { stable_end(text,s.text_sent,cap-size) } else { text.len() }
+    if end > s.text_sent && text.byte(end-1) == 32 { end -= 1 }
+    let out = text[s.text_sent..end].clone()
+    s.text_sent = end
+    drop_sent(mut text,mut s.text_sent,if open { cap-size } else { CONTEXT_UNITS })
+    s.views[0].page.text.content = text
     if std.json.find_escape(out,0) < out.len() {
         let quoted = std.json.encode(out)
         out = quoted[1..quoted.len()-1].clone()

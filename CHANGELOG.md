@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 (2026-12-30)
 
-- Building the package and using the native Blood packages now requires Blood 0.0.26. The JavaScript API, the AST format and the zero-import Wasm module are unchanged.
+- Building the package and using the native Blood packages now requires Blood 0.0.28. The JavaScript API, the AST format and the zero-import Wasm module are unchanged.
+- A new WebAssembly instance starts with 448 KiB of memory instead of 1,152 KiB. Every concurrent stream owns an instance and saves about 700 KiB.
+- After a trap, the parser no longer calls into the failed instance to release memory. The original error reaches the caller and the next call uses a new instance. Hosts using `parser.wasm` directly must drop the instance after a trap, since `blood_alloc` and `blood_free` now trap too.
+- Shortened text no longer splits visible characters. With a decomposed `é`, a limit of 4 turned `Café` into `Cafe` and now returns `Caf`. Flags and joined emoji such as families or skin tones stay whole too. This applies to `text.maxLength`, `markdown.maxLength`, selected text and button labels, in buffered and streamed calls. The result can end a few units below the limit.
 - Windows-1252 and Latin-1 pages decode faster. Runs of ASCII are copied whole instead of one character at a time.
 - Unquoted attribute values are scanned with SIMD up to the end of the input.
 

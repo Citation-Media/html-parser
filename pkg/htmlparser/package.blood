@@ -1,6 +1,6 @@
 Package {
     name: "htmlparser"
-    version: "0.10.1"
+    version: "0.11.0"
     src: "."
     caps: []
     deps: [Dep { name: "htmltokens" }, Dep { name: "html", source: .Blood }]

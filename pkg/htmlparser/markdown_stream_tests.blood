@@ -58,6 +58,8 @@ test "Markdown stream caps apply across chunks without splitting UTF-16 pairs" {
     for cap in 1..16 {
         let opts = Options {url:"https://site.test/",operation:"markdownStream",markdown:true,content_only:true,markdown_max_length:cap}
         stream_md_check("<p>x🌳bc</p><p>🙂more</p>",opts)?
+        stream_md_check("<p>Cafe\u{301} <b>Mu\u{308}</b>\u{301}n</p><p>\u{301}❤\u{fe0f}</p><a href=/x>u\u{308}</a>",opts)?
+        stream_md_check("<p>a<b>🇩</b>🇪🇫🇷 👩‍👩‍👧</p>",opts)?
     }
 }
 

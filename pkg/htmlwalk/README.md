@@ -2,7 +2,7 @@
 
 `htmlwalk` exposes a native Blood traversal of a document or fragment. It uses [htmltokens](../htmltokens/README.md) for scanning and Blood's `html` package for entity decoding. There is no DOM, host capability, URL handling, content filter or selector dependency.
 
-From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.10.1 --name htmlwalk --path pkg/htmlwalk`. Commit the generated `package.lock`. For a local workspace add this directory and `pkg/htmltokens` to its members and add `Dep { name: "htmlwalk" }` to the consumer.
+From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmlwalk --path pkg/htmlwalk`. Commit the generated `package.lock`. For a local workspace add this directory and `pkg/htmltokens` to its members and add `Dep { name: "htmlwalk" }` to the consumer.
 
 ## Reading events
 
