@@ -5,7 +5,7 @@ Extract structured data, stream JSON, render Markdown or edit an HTML syntax tre
 | Environment | How to use it |
 | --- | --- |
 | Node.js 22+ or Cloudflare Workers | `npm install @citation-media/html-parser`. Includes ESM, TypeScript declarations and the compiled Wasm. Zero runtime or peer npm dependencies. |
-| Native Blood | `blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmlparser --path pkg/htmlparser`. See the [Git packages](docs/BLOOD.md). |
+| Native Blood | `blood pkg add github:Citation-Media/html-parser@v0.12.0 --name htmlparser --path pkg/htmlparser`. See the [Git packages](docs/BLOOD.md). |
 | Another Wasm host | Download `parser.wasm` from the [release](https://github.com/Citation-Media/html-parser/releases) or resolve `@citation-media/html-parser/parser.wasm`. The [binary interface](docs/WASM.md) requires no host imports, JavaScript or WASI. |
 
 The npm entry point uses a JavaScript adapter for module loading, typed options, byte transfers and Web Streams. Node loads the sibling binary on first use. Wrangler imports a compiled Wasm module directly. Browser bundlers need package import conditions, top-level await and a way to serve `parser.wasm` beside the output module. When a bundler leaves the asset URL intact, copy `node_modules/@citation-media/html-parser/dist/parser.wasm` to that location. All targets require WebAssembly SIMD.
@@ -106,4 +106,4 @@ Update the npm and Blood package versions together with `CHANGELOG.md`. A matchi
 
 ## License
 
-[MIT](LICENSE). Third-party notices are in [licenses](https://github.com/Citation-Media/html-parser/tree/v0.11.0/licenses).
+[MIT](LICENSE). Third-party notices are in [licenses](https://github.com/Citation-Media/html-parser/tree/v0.12.0/licenses).

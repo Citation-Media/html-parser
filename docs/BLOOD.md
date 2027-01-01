@@ -7,7 +7,7 @@ The native parser works without Node, npm, Wasm, FFI permissions or host callbac
 Run the command inside the consuming package.
 
 ```sh
-blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmlparser --path pkg/htmlparser
+blood pkg add github:Citation-Media/html-parser@v0.12.0 --name htmlparser --path pkg/htmlparser
 blood check --frozen
 ```
 
@@ -16,14 +16,14 @@ Keep the generated `package.lock` with the consumer. Use the package path becaus
 | Package | Use | Dependencies |
 | --- | --- | --- |
 | `pkg/htmlparser` | Extraction, Markdown, cleaning, typed AST, replay and streaming | `htmltokens` and Blood `html` |
-| [`pkg/htmlwalk`](https://github.com/Citation-Media/html-parser/tree/v0.11.0/pkg/htmlwalk) | A consumer-owned stack of HTML elements, events and ranges | `htmltokens` and Blood `html` |
-| [`pkg/htmltokens`](https://github.com/Citation-Media/html-parser/tree/v0.11.0/pkg/htmltokens) | Tokenize UTF-8 fragments and inspect source ranges | None |
+| [`pkg/htmlwalk`](https://github.com/Citation-Media/html-parser/tree/v0.12.0/pkg/htmlwalk) | A consumer-owned stack of HTML elements, events and ranges | `htmltokens` and Blood `html` |
+| [`pkg/htmltokens`](https://github.com/Citation-Media/html-parser/tree/v0.12.0/pkg/htmltokens) | Tokenize UTF-8 fragments and inspect source ranges | None |
 
 Only add a smaller package directly if you use its API.
 
 ```sh
-blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmlwalk --path pkg/htmlwalk
-blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmltokens --path pkg/htmltokens
+blood pkg add github:Citation-Media/html-parser@v0.12.0 --name htmlwalk --path pkg/htmlwalk
+blood pkg add github:Citation-Media/html-parser@v0.12.0 --name htmltokens --path pkg/htmltokens
 ```
 
 ## Walking SVG and MathML
