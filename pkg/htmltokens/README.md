@@ -2,7 +2,7 @@
 
 This Blood package reads tag names, attributes, text and declarations as UTF-8 byte ranges. It has no package dependencies, FFI or host capabilities. Use it when your application owns the meaning of the markup and needs neither a document tree nor URL handling.
 
-From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.11.0 --name htmltokens --path pkg/htmltokens`. Commit the generated `package.lock`. For a local workspace add this directory to its members and add `Dep { name: "htmltokens" }` to the consumer.
+From the consuming package, run `blood pkg add github:Citation-Media/html-parser@v0.12.0 --name htmltokens --path pkg/htmltokens`. Commit the generated `package.lock`. For a local workspace add this directory to its members and add `Dep { name: "htmltokens" }` to the consumer.
 
 ```blood
 pub fn first_href(src: str) -> Option<str> {

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2027-01-01)
 
 - Building the package and using the native Blood packages now requires Blood 0.0.30. The JavaScript API, the AST format and the zero-import Wasm module are unchanged.
 - `parser.wasm` is 11% smaller, 9% with gzip.
