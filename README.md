@@ -89,7 +89,7 @@ Remove the converter peer dependency if your application only needed it for this
 
 ## Develop and release
 
-Development uses Node 24, Blood 0.0.28, Clang and `wasm-ld`. The [workspace](workspace.blood) pins Blood. The npm package needs no compiler after installation.
+Development uses Node 24, Blood 0.0.30, Clang and `wasm-ld`. The [workspace](workspace.blood) pins Blood. The npm package needs no compiler after installation.
 
 ```sh
 npm ci
